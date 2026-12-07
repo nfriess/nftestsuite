@@ -1,0 +1,35 @@
+testcase:
+
+  # Listeners are started (with nc) before any probe runs and are stopped when
+  # the test case ends.  'host' optionally binds the listener to one address
+  # of the network; otherwise it listens on all of them.
+  listeners:
+    - network: wan
+      protocol: tcp
+      port: 22
+    - network: wan
+      host: 1.2.3.5
+      protocol: tcp
+      port: 80
+
+  # Probes run in order.  Each sends from the given network to the
+  # destination and checks the outcome:
+  #   accept  - the probe reached one of the listeners above
+  #   reject  - the connection was refused (TCP RST or ICMP unreachable)
+  #   timeout - no answer at all, e.g. a DROP rule
+  probe:
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 22
+      expect: accept
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 80
+      expect: accept
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 1234        # nothing listens here, so the wan host itself refuses it
+      expect: reject
