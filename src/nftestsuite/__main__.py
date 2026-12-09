@@ -53,6 +53,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="where to write the generated script locally (default: %(default)s); "
                              "the device output is saved alongside it with a .log suffix, and the test case "
                              "scripts in a 'testcases' directory next to it")
+    parser.add_argument("-x", "--stop-on-failure", action="store_true",
+                        help="stop at the first failed test (probe) instead of running every test case")
     parser.add_argument("-n", "--dry-run", action="store_true",
                         help="only generate the script, do not connect to the device")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable debug logging")
@@ -144,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Configuration error: %s", e)
         return ExitCode.CONFIG_ERROR
 
-    script = generate_script(config)
+    script = generate_script(config, stop_on_failure=args.stop_on_failure)
     try:
         testcase_lib = TESTCASE_LIB_PATH.read_text()
     except OSError as e:

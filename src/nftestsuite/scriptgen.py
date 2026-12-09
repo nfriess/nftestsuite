@@ -12,7 +12,7 @@ import shlex
 
 from .config import CLEANUP_HOOKS, HOOK_NAMES, Network, TestSuiteConfig
 from .exitcodes import DESCRIPTIONS, SCRIPT_CODES, ExitCode
-from .testgen import REMOTE_TESTCASE_DIR, TESTCASE_FAILED, TESTCASE_LIB_NAME, TESTCASE_PASSED
+from .testgen import REMOTE_TESTCASE_DIR, TESTCASE_LIB_NAME
 
 REMOTE_SCRIPT_PATH = "/tmp/nftestsuite.sh"
 REMOTE_PIDFILE = "/tmp/nftestsuite.pid"
@@ -170,8 +170,8 @@ run_steps() {
 	run_testsuite
 	case $? in
 	0) ;;
-	1) record_failure @@TEST_SUITE@@ "Test suite failed: a test case failed"; return ;;
-	*) record_failure @@TEST_CASE_ERROR@@ "Test suite failed: a test case failed with an error"; return ;;
+	1) record_failure @@TEST_SUITE@@ "Test suite failed: one or more tests failed"; return ;;
+	*) record_failure @@TEST_CASE_ERROR@@ "Test suite failed: a test case stopped early with an error"; return ;;
 	esac
 }
 
@@ -202,7 +202,7 @@ unwind() {
 }
 
 finish() {
-	rm -f "$PIDFILE" "$HOOK_FIFO"
+	rm -f "$PIDFILE" "$HOOK_FIFO" "$RESULTS_FILE"
 	if [ "$RC" -eq 0 ]; then
 		log INFO "Test suite run completed successfully"
 	else
@@ -372,66 +372,128 @@ def _network_section(networks: tuple[Network, ...]) -> list[str]:
     return lines
 
 
-def _testsuite_section() -> list[str]:
-    lines = _section("Test suite")
-    lines += [
-        f"TESTCASE_DIR={q(REMOTE_TESTCASE_DIR)}",
-        f"TESTCASE_LIB_NAME={q(TESTCASE_LIB_NAME)}",
-        "",
-        "# is_testcase <file>",
-        "is_testcase() {",
-        '\t[ -f "$1" ] && [ "${1##*/}" != "$TESTCASE_LIB_NAME" ]',
-        "}",
-        "",
-        "# Run every test case script in TESTCASE_DIR in alphabetical order (the",
-        "# shell sorts glob results, like ls), skipping the shared functions file.",
-        "# Stops at the first test case that does not pass.  Returns 0 if all",
-        "# passed, 1 if one failed, 2 on error.",
-        "run_testsuite() {",
-        '\tif [ ! -d "$TESTCASE_DIR" ]; then',
-        '\t\tlog ERROR "Test case directory $TESTCASE_DIR does not exist"',
-        "\t\treturn 2",
-        "\tfi",
-        "\t_tc_total=0",
-        '\tfor _tc in "$TESTCASE_DIR"/*.sh; do',
-        '\t\tif is_testcase "$_tc"; then',
-        "\t\t\t_tc_total=$((_tc_total + 1))",
-        "\t\tfi",
-        "\tdone",
-        '\tif [ "$_tc_total" -eq 0 ]; then',
-        '\t\tlog WARNING "No test cases found in $TESTCASE_DIR"',
-        "\t\treturn 0",
-        "\tfi",
-        "\t_tc_num=0",
-        '\tfor _tc in "$TESTCASE_DIR"/*.sh; do',
-        '\t\tif ! is_testcase "$_tc"; then',
-        "\t\t\tcontinue",
-        "\t\tfi",
-        "\t\t_tc_num=$((_tc_num + 1))",
-        '\t\t_tc_name=$(basename "$_tc" .sh)',
-        '\t\tlog INFO "---- Test case $_tc_num/$_tc_total: $_tc_name ----"',
-        '\t\tsh "$_tc" </dev/null',
-        "\t\t_tc_rc=$?",
-        '\t\tcase "$_tc_rc" in',
-        f"\t{TESTCASE_PASSED}) ;;",
-        f"\t{TESTCASE_FAILED})",
-        '\t\tlog ERROR "Test case $_tc_name FAILED ($((_tc_num - 1)) of $_tc_total passed, stopping)"',
-        "\t\treturn 1",
-        "\t\t;;",
-        "\t*)",
-        '\t\tlog ERROR "Test case $_tc_name FAILED with an error before all of its probes ran ($((_tc_num - 1)) of $_tc_total passed, stopping)"',
-        "\t\treturn 2",
-        "\t\t;;",
-        "\tesac",
-        "\tdone",
-        '\tlog INFO "All $_tc_total test case(s) passed"',
-        "\treturn 0",
-        "}",
-    ]
-    return lines
+_TESTSUITE = r"""
+TESTCASE_DIR=@@TESTCASE_DIR@@
+TESTCASE_LIB_NAME=@@TESTCASE_LIB_NAME@@
+STOP_ON_FAILURE=@@STOP_ON_FAILURE@@
+RESULTS_FILE="/tmp/nftestsuite.results.$$"
+
+# is_testcase <file>
+is_testcase() {
+	[ -f "$1" ] && [ "${1##*/}" != "$TESTCASE_LIB_NAME" ]
+}
+
+# Run every test case script in TESTCASE_DIR in alphabetical order (the shell
+# sorts glob results, like ls), skipping the shared functions file.  A test is
+# one probe.  By default every test case runs; with STOP_ON_FAILURE=1 the run
+# stops at the first failed test.  Each test case appends its results to
+# RESULTS_FILE (see testcase-functions.sh), which are summed up at the end.
+#
+# Returns 0 if every test passed, 1 if any failed, 2 if a test case stopped
+# early with an error.
+run_testsuite() {
+	if [ ! -d "$TESTCASE_DIR" ]; then
+		log ERROR "Test case directory $TESTCASE_DIR does not exist"
+		return 2
+	fi
+	_ts_cases=0
+	_ts_tests=0
+	for _tc in "$TESTCASE_DIR"/*.sh; do
+		if is_testcase "$_tc"; then
+			_ts_cases=$((_ts_cases + 1))
+			_tc_count=$(sed -n 's/^PROBE_COUNT=//p' "$_tc")
+			_ts_tests=$((_ts_tests + ${_tc_count:-0}))
+		fi
+	done
+	if [ "$_ts_cases" -eq 0 ]; then
+		log WARNING "No test cases found in $TESTCASE_DIR"
+		return 0
+	fi
+	: >"$RESULTS_FILE"
+	if [ "$STOP_ON_FAILURE" -eq 1 ]; then
+		log INFO "Running $_ts_tests test(s) in $_ts_cases test case(s), stopping at the first failure"
+	else
+		log INFO "Running $_ts_tests test(s) in $_ts_cases test case(s)"
+	fi
+
+	_ts_passed=0
+	_ts_failed=0
+	_ts_errors=0
+	_ts_ran=0
+	_tc_num=0
+	for _tc in "$TESTCASE_DIR"/*.sh; do
+		if ! is_testcase "$_tc"; then
+			continue
+		fi
+		_tc_num=$((_tc_num + 1))
+		_tc_name=$(basename "$_tc" .sh)
+		log INFO "---- Test case $_tc_num/$_ts_cases: $_tc_name ----"
+		STOP_ON_FAILURE="$STOP_ON_FAILURE" RESULTS_FILE="$RESULTS_FILE" sh "$_tc" </dev/null
+		_tc_rc=$?
+		_ts_ran=$((_ts_ran + 1))
+		_tc_result=$(grep "^result|$_tc_name|" "$RESULTS_FILE" | tail -n 1)
+		if [ -n "$_tc_result" ]; then
+			_ts_passed=$((_ts_passed + $(echo "$_tc_result" | cut -d'|' -f3)))
+			_ts_failed=$((_ts_failed + $(echo "$_tc_result" | cut -d'|' -f4)))
+		fi
+		if [ "$_tc_rc" -ne 0 ] && [ "$_tc_rc" -ne 1 ]; then
+			_ts_errors=$((_ts_errors + 1))
+			if ! grep -q "^error|$_tc_name|" "$RESULTS_FILE"; then
+				echo "error|$_tc_name|exited with code $_tc_rc" >>"$RESULTS_FILE"
+			fi
+		fi
+		if [ "$_tc_rc" -ne 0 ] && [ "$STOP_ON_FAILURE" -eq 1 ]; then
+			if [ "$_tc_num" -lt "$_ts_cases" ]; then
+				log ERROR "Stopping at the first failure (--stop-on-failure): $((_ts_cases - _tc_num)) test case(s) not run"
+			fi
+			break
+		fi
+	done
+
+	report_results
+	if [ "$_ts_errors" -gt 0 ]; then
+		return 2
+	fi
+	if [ "$_ts_failed" -gt 0 ]; then
+		return 1
+	fi
+	return 0
+}
+
+report_results() {
+	_ts_notrun=$((_ts_tests - _ts_passed - _ts_failed))
+	_ts_summary="Test results: $_ts_passed passed, $_ts_failed failed, $_ts_notrun not run (of $_ts_tests tests in $_ts_cases test cases)"
+	if [ "$_ts_failed" -eq 0 ] && [ "$_ts_notrun" -eq 0 ]; then
+		log INFO "==== $_ts_summary ===="
+		return
+	fi
+	log ERROR "==== $_ts_summary ===="
+	if [ "$_ts_failed" -gt 0 ]; then
+		log ERROR "Failed tests:"
+		grep '^failure|' "$RESULTS_FILE" | while IFS='|' read -r _rr_kind _rr_name _rr_text; do
+			log ERROR "  $_rr_name: $_rr_text"
+		done
+	fi
+	if [ "$_ts_errors" -gt 0 ]; then
+		log ERROR "Test cases that stopped early because of an error:"
+		grep '^error|' "$RESULTS_FILE" | while IFS='|' read -r _rr_kind _rr_name _rr_text; do
+			log ERROR "  $_rr_name: $_rr_text"
+		done
+	fi
+}
+"""
 
 
-def generate_script(config: TestSuiteConfig) -> str:
+def _testsuite_section(stop_on_failure: bool) -> list[str]:
+    section = (
+        _TESTSUITE.replace("@@TESTCASE_DIR@@", q(REMOTE_TESTCASE_DIR))
+        .replace("@@TESTCASE_LIB_NAME@@", q(TESTCASE_LIB_NAME))
+        .replace("@@STOP_ON_FAILURE@@", "1" if stop_on_failure else "0")
+    )
+    return _section("Test suite") + section.strip("\n").split("\n")
+
+
+def generate_script(config: TestSuiteConfig, stop_on_failure: bool = False) -> str:
     codes = {code.name: str(int(code)) for code in ExitCode}
     replacements = {
         "GENERATED": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -453,7 +515,7 @@ def generate_script(config: TestSuiteConfig) -> str:
     for name in HOOK_NAMES:
         lines += _hook_function(name, config.hooks[name])
     lines += _network_section(config.networks)
-    lines += _testsuite_section()
+    lines += _testsuite_section(stop_on_failure)
     script = "\n".join(lines) + "\n" + fill(_WORKFLOW)
     assert "@@" not in script, "unreplaced placeholder in script template"
     return script

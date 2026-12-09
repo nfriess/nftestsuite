@@ -5,7 +5,7 @@
 #
 #   listener <namespace> <tcp|udp> <port> [<host>]     (zero or more)
 #   testcase_start
-#   probe <namespace> <tcp|udp> <destination> <port> <accept|reject|timeout>
+#   probe <namespace> <tcp|udp> <destination> <port> <accept|reject|timeout> [<source>]
 #                                                      (one or more)
 #   testcase_finish
 #
@@ -27,6 +27,14 @@
 #
 # Exit codes: 0 all probes passed, 1 at least one probe failed, 2 failed with
 # an error before all probes ran (e.g. a listener could not be started).
+#
+# Set by the main script in the environment:
+#   STOP_ON_FAILURE=1   stop at the first probe that fails
+#   RESULTS_FILE        file to append the results to, one line each, fields
+#                       separated by '|':
+#                         result|<test case>|<passed>|<failed>
+#                         failure|<test case>|<description of the failed probe>
+#                         error|<test case>|<why it stopped early>
 #
 # This file is also run directly (sh testcase-functions.sh --listener ...)
 # inside a namespace to run one listener.
@@ -272,7 +280,7 @@ stop_probe() {
 	fi
 }
 
-# run_probe <index> <namespace> <protocol> <destination> <port> <expect>
+# run_probe <index> <namespace> <protocol> <destination> <port> <expect> [<source>]
 #
 # netcat runs in the background and the script decides when the probe is
 # over, because netcat variants disagree on when to quit (some keep an idle
@@ -287,7 +295,8 @@ run_probe() {
 	_rp_dst="$4"
 	_rp_port="$5"
 	_rp_expect="$6"
-	_rp_desc="probe $1: $_rp_ns -> $_rp_dst $_rp_proto/$_rp_port"
+	_rp_src="${7:-}"
+	_rp_desc="probe $1: $_rp_ns${_rp_src:+ ($_rp_src)} -> $_rp_dst $_rp_proto/$_rp_port"
 	_rp_token="nftestsuite-$TESTCASE-probe$1-$$"
 	_rp_out="$WORKDIR/probe_$1.out"
 	# Listeners restart after each connection; make sure they are back
@@ -298,6 +307,9 @@ run_probe() {
 	set -- -n -v -w "$PROBE_TIMEOUT"
 	if [ "$_rp_proto" = udp ]; then
 		set -- "$@" -u
+	fi
+	if [ -n "$_rp_src" ]; then
+		set -- "$@" -s "$_rp_src"
 	fi
 	set -- "$@" "$_rp_dst" "$_rp_port"
 	log DEBUG "+ ip netns exec $_rp_ns $NC $*"
@@ -352,6 +364,7 @@ run_probe() {
 		return 0
 	fi
 	log ERROR "FAIL $_rp_desc: expected $_rp_expect, got $_rp_result"
+	record_result failure "$_rp_desc: expected $_rp_expect, got $_rp_result"
 	if [ "$_rp_result" = accept-elsewhere ]; then
 		log ERROR "  (the connection succeeded, but none of this test case's listeners received the probe)"
 	fi
@@ -361,13 +374,23 @@ run_probe() {
 	return 1
 }
 
-# probe <namespace> <tcp|udp> <destination> <port> <accept|reject|timeout>
+# probe <namespace> <tcp|udp> <destination> <port> <accept|reject|timeout> [<source>]
 probe() {
 	PROBE_NUM=$((PROBE_NUM + 1))
 	run_probe "$PROBE_NUM" "$@"
 	case $? in
 	0) PASSED=$((PASSED + 1)) ;;
-	1) FAILED=$((FAILED + 1)) ;;
+	1)
+		FAILED=$((FAILED + 1))
+		if [ "${STOP_ON_FAILURE:-0}" = 1 ] && [ "$PROBE_NUM" -lt "$PROBE_COUNT" ]; then
+			if [ "$((PROBE_NUM + 1))" -eq "$PROBE_COUNT" ]; then
+				log ERROR "Stopping at the first failure (--stop-on-failure): probe $PROBE_COUNT was not run"
+			else
+				log ERROR "Stopping at the first failure (--stop-on-failure): probes $((PROBE_NUM + 1)) to $PROBE_COUNT were not run"
+			fi
+			exit 1
+		fi
+		;;
 	*) abort_testcase "a listener stopped listening, so probes $PROBE_NUM to $PROBE_COUNT were not run" ;;
 	esac
 }
@@ -376,13 +399,24 @@ probe() {
 # Test case start and finish
 # ---------------------------------------------------------------------------
 
+# record_result <kind> <text...>: append a line to RESULTS_FILE (if set).
+record_result() {
+	if [ -n "${RESULTS_FILE:-}" ]; then
+		_rr_kind="$1"
+		shift
+		printf '%s|%s|%s\n' "$_rr_kind" "$TESTCASE" "$*" >>"$RESULTS_FILE"
+	fi
+}
+
 # abort_testcase <reason>: the test case failed with an error before all of
 # its probes could run.
 abort_testcase() {
 	log ERROR "Test case FAILED: $1"
+	record_result error "$1"
 	exit 2
 }
 
+# Runs on exit, however the test case ends.
 cleanup() {
 	trap '' INT TERM HUP PIPE
 	stop_probe
@@ -390,10 +424,16 @@ cleanup() {
 	if [ -n "$WORKDIR" ]; then
 		rm -rf "$WORKDIR"
 	fi
+	record_result result "$PASSED|$FAILED"
 }
 
 testcase_start() {
 	# Sub-second sleeps if busybox supports them, otherwise whole seconds
+	# Report results however the test case ends from here on
+	trap cleanup EXIT
+	trap 'abort_testcase "interrupted"' INT TERM HUP
+	trap 'exit 2' PIPE
+
 	if sleep 0.1 2>/dev/null; then
 		WAIT_STEP=0.1
 		WAIT_TRIES=50
@@ -411,9 +451,6 @@ testcase_start() {
 	fi
 
 	WORKDIR=$(mktemp -d /tmp/nftestsuite-tc.XXXXXX) || abort_testcase "could not create a temporary directory"
-	trap cleanup EXIT
-	trap 'abort_testcase "interrupted"' INT TERM HUP
-	trap 'exit 2' PIPE
 
 	log INFO "Starting test case: $LISTENER_COUNT listener(s), $PROBE_COUNT probe(s)"
 	start_listeners

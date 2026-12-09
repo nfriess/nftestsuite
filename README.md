@@ -95,7 +95,9 @@ Each file in `conf/testcases/` (`*.yaml`) is one test case; see
   address of that network.
 - **`probe`**: connection attempts to make, in order. Each is sent from a
   network's namespace to a destination address, protocol and port, with the
-  expected outcome:
+  expected outcome. An optional `source` picks which of the network's
+  addresses the probe is sent from (by default the kernel picks one, usually
+  the first), for testing rules that match on a source host:
 
   | `expect`  | Passes when                                                       |
   |-----------|-------------------------------------------------------------------|
@@ -111,10 +113,26 @@ something else (for instance a service on the router itself) is reported as
 Test cases run in alphabetical order of their file names, so prefix them with
 numbers (`10-lan-to-wan.yaml`, `20-port-forwards.yaml`, …) to control the order.
 The name `testcase-functions` is reserved for the shared functions file.
-A test case passes only if all of its probes pass; every probe is run even after
-one fails, so you see all the results. The suite stops at the first test case
-that fails. Listeners are stopped at the end of every test case, whether it
-passed, failed or was interrupted.
+Each probe counts as one **test**. By default every test in every test case is
+run, even after failures: each failure is reported as it happens, and the run
+ends with a summary that counts the tests and lists the failed ones:
+
+```
+[ ERROR ] ==== Test results: 5 passed, 2 failed, 2 not run (of 9 tests in 4 test cases) ====
+[ ERROR ] Failed tests:
+[ ERROR ]   20-fails: probe 2: lan -> 1.2.3.5 tcp/2222: expected accept, got timeout
+[ ERROR ]   20-fails: probe 3: lan -> 1.2.3.5 tcp/4444: expected timeout, got reject
+[ ERROR ] Test cases that stopped early because of an error:
+[ ERROR ]   30-error: not all listeners could be started, so no probes were run
+```
+
+Tests are "not run" when their test case stopped early because of an error (for
+example a listener that could not start); the other test cases still run. With
+`--stop-on-failure` (`-x`) the run instead stops at the first failed test or
+test case error, and the remaining tests are counted as not run.
+
+Listeners are stopped at the end of every test case, whether it passed, failed
+or was interrupted.
 
 ### netcat
 
@@ -185,7 +203,7 @@ whose key has *changed* is refused.
 ## Usage
 
 ```sh
-nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-n] [-v]
+nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-x] [-n] [-v]
 ```
 
 | Option              | Description                                                                 |
@@ -193,6 +211,7 @@ nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-n] [-v]
 | `-c`, `--config`    | Test suite configuration (default `conf/testsuite.yaml`)                    |
 | `-t`, `--testcases` | Test case directory (default: `testcases/` next to the config file)         |
 | `-o`, `--output`    | Where to write the generated script (default `build/testsuite.sh`). The test case scripts go in `testcases/` next to it, and the device output is saved next to it with a `.log` suffix. |
+| `-x`, `--stop-on-failure` | Stop at the first failed test (probe) instead of running all the tests |
 | `-n`, `--dry-run`   | Only generate the script; do not connect to the device                      |
 | `-v`, `--verbose`   | Show debug messages, including every command the script runs                |
 
@@ -256,8 +275,8 @@ failure determines the code.
 | 21   | A namespace or interface name is already in use on the device     |
 | 30   | `setupFirewall` hook failed                                       |
 | 40   | `beforeTestSuite` hook failed                                     |
-| 50   | Test suite failed: a probe in a test case did not behave as expected |
-| 51   | Test suite failed: a test case hit an error before all of its probes ran (e.g. a listener failed to start) |
+| 50   | Test suite failed: one or more tests (probes) did not behave as expected |
+| 51   | Test suite failed: a test case stopped early with an error (e.g. a listener failed to start), so some tests were not run. Takes precedence over 50 |
 | 60   | `afterTestSuite` hook failed                                      |
 | 70   | `cleanupFirewall` hook failed                                     |
 | 80   | Network namespace cleanup failed                                  |

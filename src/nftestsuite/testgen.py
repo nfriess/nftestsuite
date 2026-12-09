@@ -63,7 +63,8 @@ def _body(tc: TestCase) -> list[str]:
         lines.append("")
     lines += ["testcase_start", ""]
     for pr in tc.probes:
-        lines.append(f"probe {q(pr.network)} {pr.protocol} {q(str(pr.destination))} {pr.port} {pr.expect}")
+        source = f" {q(str(pr.source))}" if pr.source is not None else ""
+        lines.append(f"probe {q(pr.network)} {pr.protocol} {q(str(pr.destination))} {pr.port} {pr.expect}{source}")
     lines += ["", "testcase_finish"]
     return lines
 

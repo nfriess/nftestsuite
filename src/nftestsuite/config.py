@@ -25,7 +25,7 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _KNOWN_KEYS = {"host", "port", "username", "password", "preventCleanup", "netcat", "probeTimeout",
                "networks", "files", "hooks"}
 _LISTENER_KEYS = {"network", "host", "protocol", "port"}
-_PROBE_KEYS = {"network", "destination", "protocol", "port", "expect"}
+_PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect"}
 PROTOCOLS = ("tcp", "udp")
 RESERVED_TESTCASE_NAME = "testcase-functions"  # testcase-functions.sh is the shared library
 EXPECTATIONS = ("accept", "reject", "timeout")
@@ -69,6 +69,7 @@ class Probe:
     protocol: str
     port: int
     expect: str
+    source: IPAddress | None = None
 
 
 @dataclass(frozen=True)
@@ -312,8 +313,18 @@ def _parse_listener(raw: Any, networks: dict[str, Network], where: str) -> Liste
 def _parse_probe(raw: Any, networks: dict[str, Network], where: str) -> Probe:
     _expect(raw, dict, where)
     _warn_unknown(raw, _PROBE_KEYS, where)
+    net = _parse_network_ref(raw.get("network"), networks, f"{where}.network")
+    source = None
+    if raw.get("source") is not None:
+        source = _parse_ip(raw["source"], f"{where}.source")
+        if source not in {a.ip for a in net.remote_addresses}:
+            raise ConfigError(
+                f"{where}.source: {source} is not one of the addresses of network {net.name!r} "
+                f"({', '.join(str(a.ip) for a in net.remote_addresses) or 'none'}), so no probe could be sent from it"
+            )
     return Probe(
-        network=_parse_network_ref(raw.get("network"), networks, f"{where}.network").name,
+        network=net.name,
+        source=source,
         destination=_parse_ip(raw.get("destination"), f"{where}.destination"),
         protocol=_parse_choice(raw.get("protocol"), PROTOCOLS, f"{where}.protocol"),
         port=_parse_port(raw.get("port"), f"{where}.port"),
