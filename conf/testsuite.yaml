@@ -26,6 +26,7 @@ testsuite:
       remote:
         ipaddress:                # The IP addreses to assign to the veth inside the network namespace
           - 10.10.1.50/24
+          - 10.10.1.51/24
         #ifname: innerlan         # Optional veth name from the network namespace
         #defaultRoute: false       # Optional flag to prevent the default route for the network namespace
     - name: wan
@@ -38,22 +39,19 @@ testsuite:
 
   # A list of files to copy to the device being tested
   files:
-    - files/shorewall.tgz:/tmp/shorewall.tgz
+    - files/firewall.sh:/tmp/firewall.sh
 
   hooks:
 
     setupFirewall:
-      - echo "Setup firewall hook"
+      - sh /tmp/firewall.sh
     cleanupFirewall:
       - echo "Cleanup firewall hook"
-
     beforeNetworkSetup:
       - apk update
-      - apk add iptables-nft ip-tiny kmod-veth netcat shorewall perlbase-sys perlbase-sort kmod-ipt-conntrack kmod-ipt-nat
-      - rm -R -f /etc/shorewall
-      - tar -C /etc -xzf /tmp/shorewall.tgz
+      - apk add iptables-nft ip-tiny kmod-veth kmod-ipt-conntrack kmod-ipt-nat netcat
     beforeTestSuite:
-      - sh -c "/usr/sbin/shorewall restart; iptables -I INPUT -i br-lan -j ACCEPT; iptables -I OUTPUT -o br-lan -j ACCEPT"
+      - echo "Before testsuite hook"
     afterTestSuite:
       - echo "After testsuite hook"
     afterNetworkCleanup:
