@@ -117,7 +117,9 @@ run_hook() {
 		_hook_watchdog=$!
 		wait "$_hook_reader" 2>/dev/null
 		_hook_reader_rc=$?
-		kill "$_hook_watchdog" 2>/dev/null
+		# KILL, not TERM: during the unwind the watchdog starts with TERM
+		# ignored, and a quiet hook can end before it has restored TERM.
+		kill -KILL "$_hook_watchdog" 2>/dev/null
 		wait "$_hook_watchdog" 2>/dev/null
 		if [ "$_hook_reader_rc" -gt 128 ]; then
 			log WARNING "[$1] Something started by this command is still holding its output open; further output from it is not shown"
@@ -275,6 +277,16 @@ def _peer_tmp_name(index: int) -> str:
     return f"nftsp{index}"
 
 
+def _addr_flags(addr) -> str:
+    if addr.version == 6:
+        return " nodad"
+    # Set the subnet's broadcast address explicitly (older kernels don't
+    # derive it from the prefix), so broadcast probes work in both directions.
+    if addr.network.prefixlen < 31:
+        return " brd +"
+    return ""
+
+
 def _network_functions(index: int, net: Network) -> list[str]:
     ns, lif, rif, tmp = q(net.name), q(net.local_ifname), q(net.remote_ifname), q(_peer_tmp_name(index))
     nsx = f"ip netns exec {ns}"
@@ -305,11 +317,23 @@ def _network_functions(index: int, net: Network) -> list[str]:
         f"\trun {nsx} ip link set {tmp} name {rif} || return 1",
         f"\trun {nsx} ip link set lo up || return 1",
     ]
+    # IPv6: the configured addresses skip duplicate address detection
+    # ("nodad"), and so do the link-local addresses the kernel adds when the
+    # link comes up (accept_dad=0 before that).  A tentative link-local
+    # address on the device's end would keep the device from resolving the
+    # namespace's addresses (it sends no neighbour solicitations without one),
+    # so the first IPv6 probes would time out.
+    ipv6 = any(a.version == 6 for a in net.local_addresses + net.remote_addresses)
+    no_dad = "sh -c 'echo 0 >\"/proc/sys/net/ipv6/conf/$1/accept_dad\"' sh"
+    if ipv6:
+        lines.append(f"\trun {no_dad} {lif} || return 1")
     for addr in net.local_addresses:
-        lines.append(f"\trun ip addr add {q(str(addr))} dev {lif}{' nodad' if addr.version == 6 else ''} || return 1")
+        lines.append(f"\trun ip addr add {q(str(addr))}{_addr_flags(addr)} dev {lif} || return 1")
     lines.append(f"\trun ip link set {lif} up || return 1")
+    if ipv6:
+        lines.append(f"\trun {nsx} {no_dad} {rif} || return 1")
     for addr in net.remote_addresses:
-        lines.append(f"\trun {nsx} ip addr add {q(str(addr))} dev {rif}{' nodad' if addr.version == 6 else ''} || return 1")
+        lines.append(f"\trun {nsx} ip addr add {q(str(addr))}{_addr_flags(addr)} dev {rif} || return 1")
     lines.append(f"\trun {nsx} ip link set {rif} up || return 1")
     if net.default_route:
         # Default route inside the namespace points back at the device, one

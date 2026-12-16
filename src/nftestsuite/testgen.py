@@ -15,7 +15,7 @@ import datetime
 import shlex
 from pathlib import Path
 
-from .config import TestCase, TestSuiteConfig
+from .config import Listener, TestCase, TestSuiteConfig
 
 REMOTE_TESTCASE_DIR = "/tmp/testcases"
 
@@ -40,6 +40,7 @@ _TEMPLATE = r"""#!/bin/sh
 
 TESTCASE=@@NAME@@
 NC=@@NETCAT@@
+PING=@@PING@@
 PROBE_TIMEOUT=@@PROBE_TIMEOUT@@
 PROBE_COUNT=@@PROBE_COUNT@@
 
@@ -54,17 +55,62 @@ fi
 """
 
 
-def _body(tc: TestCase) -> list[str]:
+def listener_families(ln: Listener, tc: TestCase, config: TestSuiteConfig) -> list[int]:
+    """The IP versions a listener must be listening on before the probes run.
+
+    A listener bound to a host, or joined to a multicast group, has that
+    address's family.  One without a host listens on all of its namespace's
+    addresses (ncat opens an IPv4 and an IPv6 socket); it is waited for on
+    the families this test case's probes of the same protocol use, limited to
+    the families its test network has addresses in."""
+    if ln.host is not None:
+        return [ln.host.version]
+    if ln.multicast_group is not None:
+        return [ln.multicast_group.version]
+    wanted = sorted({p.destination.version for p in tc.probes if p.protocol == ln.protocol})
+    net = config.network(ln.network)
+    if net is not None and net.remote_addresses:
+        wanted = [v for v in wanted if any(a.version == v for a in net.remote_addresses)]
+    return wanted or [4]
+
+
+def _body(tc: TestCase, config: TestSuiteConfig) -> list[str]:
+    # The network is passed as is: a test network's name is also the name of
+    # its namespace, and config.MAIN_NETWORK ("main") means the device's own
+    # one (testcase-functions.sh knows that name too).
     lines = []
     for ln in tc.listeners:
-        host = f" {q(str(ln.host))}" if ln.host is not None else ""
-        lines.append(f"listener {q(ln.network)} {ln.protocol} {ln.port}{host}")
+        opts = ""
+        if ln.host is not None:
+            opts += f" --host {q(str(ln.host))}"
+        if ln.multicast_group is not None:
+            net = config.network(ln.network)
+            assert net is not None, "multicast listeners are always in a test network"
+            opts += f" --group {q(str(ln.multicast_group))} --dev {q(net.remote_ifname)}"
+        # The families are implied by a host or group address, and IPv4 is
+        # the default, so "--families" only appears where it says something
+        families = listener_families(ln, tc, config)
+        if ln.host is None and ln.multicast_group is None and families != [4]:
+            opts += f" --families {q(' '.join(str(v) for v in families))}"
+        lines.append(f"listener {q(ln.network)} {ln.protocol} {ln.port}{opts}")
     if lines:
         lines.append("")
     lines += ["testcase_start", ""]
     for pr in tc.probes:
-        source = f" {q(str(pr.source))}" if pr.source is not None else ""
-        lines.append(f"probe {q(pr.network)} {pr.protocol} {q(str(pr.destination))} {pr.port} {pr.expect}{source}")
+        opts = ""
+        if pr.source is not None:
+            opts += f" --source {q(str(pr.source))}"
+        if pr.expect_source is not None:
+            opts += f" --expect-source {q(str(pr.expect_source))}"
+        if pr.type == "broadcast":
+            opts += " --broadcast"
+        elif pr.type == "multicast":
+            opts += f" --multicast {pr.ttl}"
+        if pr.destination_network is not None:
+            opts += f" --destination-network {q(pr.destination_network)}"
+        # icmp probes have no port: "-" keeps the arguments in place
+        port = "-" if pr.port is None else str(pr.port)
+        lines.append(f"probe {q(pr.network)} {pr.protocol} {q(str(pr.destination))} {port} {pr.expect}{opts}")
     lines += ["", "testcase_finish"]
     return lines
 
@@ -75,10 +121,11 @@ def generate_testcase_script(tc: TestCase, config: TestSuiteConfig) -> str:
         "SOURCE": str(tc.path),
         "NAME": q(tc.name),
         "NETCAT": q(config.netcat),
+        "PING": q(config.ping),
         "PROBE_TIMEOUT": str(config.probe_timeout),
         "PROBE_COUNT": str(len(tc.probes)),
         "LIB": TESTCASE_LIB_NAME,
-        "BODY": "\n".join(_body(tc)),
+        "BODY": "\n".join(_body(tc, config)),
     }
     script = _TEMPLATE
     for key, value in replacements.items():

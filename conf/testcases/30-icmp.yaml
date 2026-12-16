@@ -1,0 +1,59 @@
+testcase:
+
+  # ICMP echo (ping) probes.  A probe with "protocol: icmp" sends one echo
+  # request and has no port.  It needs no listener: the destination's kernel
+  # answers it.  The outcomes are:
+  #   accept  - an echo reply came back
+  #   reject  - an ICMP "destination unreachable" came back, e.g. from an
+  #             iptables REJECT rule
+  #   timeout - nothing came back, e.g. a DROP rule
+  # The rules these probes test are in files/firewall.sh.  See README.md, "ICMP".
+  #
+  # A probe to an IPv6 destination pings with ICMPv6; each IPv4 probe below is
+  # followed by its IPv6 counterpart.  IPv6 is not NATed by files/firewall.sh,
+  # so an IPv6 echo request arrives from the lan address it was sent from.
+
+  probe:
+    # Allowed, and masqueraded to the router's wan address.  For an icmp
+    # probe, expectSource is checked where the echo request arrives, so the
+    # destination must be an address of a test network (here wan).
+    - network: lan
+      destination: 1.2.3.5
+      protocol: icmp
+      expect: accept
+      expectSource: 1.2.3.4
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: icmp
+      expect: accept
+    # The same from the lan network's second address
+    - network: lan
+      source: 10.10.1.51
+      destination: 1.2.3.5
+      protocol: icmp
+      expect: accept
+      expectSource: 1.2.3.4
+    - network: lan
+      source: fd00:10:1::51
+      destination: 2001:db8:1:2::5
+      protocol: icmp
+      expect: accept
+      expectSource: fd00:10:1::51   # no NAT for IPv6
+    # Pings from wan into lan are dropped
+    - network: wan
+      destination: 10.10.1.50
+      protocol: icmp
+      expect: timeout
+    - network: wan
+      destination: fd00:10:1::50
+      protocol: icmp
+      expect: timeout
+    # Pings from wan to the router itself are rejected (icmp-admin-prohibited)
+    - network: wan
+      destination: 1.2.3.4
+      protocol: icmp
+      expect: reject
+    - network: wan
+      destination: 2001:db8:1:2::4
+      protocol: icmp
+      expect: reject

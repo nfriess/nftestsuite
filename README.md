@@ -90,25 +90,323 @@ to use, e.g. `ip netns del lan` or `ip link del testlan`.
 Each file in `conf/testcases/` (`*.yaml`) is one test case; see
 `conf/testcases/test1.yaml` for a commented example. A test case has:
 
-- **`listeners`**: netcat listeners to start, each in a network's namespace,
+- **`listeners`**: ncat listeners to start, each in a network's namespace,
   for a protocol (`tcp` or `udp`) and port, optionally bound to one `host`
   address of that network.
-- **`probe`**: connection attempts to make, in order. Each is sent from a
-  network's namespace to a destination address, protocol and port, with the
-  expected outcome. An optional `source` picks which of the network's
-  addresses the probe is sent from (by default the kernel picks one, usually
-  the first), for testing rules that match on a source host:
+- **`probe`**: connection attempts (or pings, see [ICMP](#icmp-ping)) to
+  make, in order. Each is sent from a network's namespace to a destination
+  address, protocol and port, with the expected outcome. An optional `source`
+  picks which of the network's addresses the probe is sent from (by default
+  the kernel picks one, usually the first), for testing rules that match on a
+  source host:
 
   | `expect`  | Passes when                                                       |
   |-----------|-------------------------------------------------------------------|
-  | `accept`  | the probe reached one of the test case's listeners                |
-  | `reject`  | the connection was refused (TCP reset or ICMP unreachable)        |
+  | `accept`  | the probe reached one of the test case's listeners (for `icmp`: an echo reply came back) |
+  | `reject`  | the connection was refused (TCP reset or an ICMP error such as port unreachable or admin prohibited; for `udp` too) |
   | `timeout` | there was no answer within `probeTimeout` seconds (e.g. DROP)     |
 
 Every probe sends a unique token, and `accept` only passes if that token is
 received by one of the test case's own listeners. A TCP connection answered by
 something else (for instance a service on the router itself) is reported as
 `accept-elsewhere` and never passes.
+
+Probe keys:
+
+| Key            | Required | Meaning                                                                  |
+|----------------|----------|--------------------------------------------------------------------------|
+| `network`      | yes      | network to send from: a configured network, or `main` (see below)       |
+| `destination`  | yes      | IPv4 or IPv6 address to send to                                          |
+| `protocol`     | yes      | `tcp`, `udp` or `icmp` (a ping, see [ICMP](#icmp-ping))                  |
+| `port`         | yes      | destination port (not for `icmp`)                                        |
+| `expect`       | yes      | `accept`, `reject` or `timeout`                                          |
+| `source`       | no       | one of the network's addresses to send from (same family as `destination`) |
+| `expectSource` | no       | address the probe must arrive from, for `accept` probes (SNAT checks)    |
+| `type`         | no       | `unicast` (default), `broadcast` or `multicast`                          |
+| `ttl`          | no       | multicast only: TTL to send with (default 8)                             |
+
+Listener keys: `network` (a configured network or `main`), `protocol`, `port`,
+and optionally `host` (an address to bind to) and `multicastGroup` (a group to
+join, see [Multicast](#multicast)). A listener without a `host` listens on
+IPv4, IPv6 or both, as the test case's probes need (see [IPv6](#ipv6)).
+
+### Checking the source address (SNAT and masquerading)
+
+Set `expectSource:` on a probe to check the source address that the probe
+arrives from, i.e. what SNAT or MASQUERADE turned it into:
+
+```yaml
+probe:
+  - network: lan
+    destination: 1.2.3.5
+    protocol: tcp
+    port: 80
+    expect: accept
+    expectSource: 1.2.3.4     # masqueraded to the router's wan address
+```
+
+The check is only made when the probe is accepted. A probe that arrives from
+another address fails with, e.g.,
+`expected accept from 1.2.3.4, got accept from 10.10.1.50`. On `reject` and
+`timeout` probes `expectSource` is ignored, which is noted in the verbose (`-v`)
+output, so the same probe list can keep `expectSource` on every entry.
+
+The sender's address comes from ncat itself: for every connection (or UDP
+sender) a listener's ncat runs a small recorder that stores the address ncat
+gives it (`NCAT_REMOTE_ADDR`) next to the token it received, so each probe is
+matched to exactly the connection that carried it. If ncat gives no address,
+the probe fails with `got accept from an unknown address` and shows what the
+listener's ncat printed.
+
+### ICMP (ping)
+
+A probe with `protocol: icmp` sends one ICMP echo request (a ping) instead of
+a connection. It has no `port` and needs no listener, because the
+destination's kernel answers it. IPv4 and IPv6 destinations both work.
+
+```yaml
+probe:
+  - network: lan
+    destination: 1.2.3.5
+    protocol: icmp
+    expect: accept
+    expectSource: 1.2.3.4       # masqueraded to the router's wan address
+  - network: wan
+    destination: 10.10.1.50
+    protocol: icmp
+    expect: timeout             # dropped
+  - network: wan
+    destination: 1.2.3.4
+    protocol: icmp
+    expect: reject              # REJECTed by the router itself
+```
+
+| `expect`  | Passes when                                                          |
+|-----------|----------------------------------------------------------------------|
+| `accept`  | an echo reply came back                                              |
+| `reject`  | an ICMP "destination unreachable" came back (e.g. an iptables `REJECT`, with any `--reject-with`) |
+| `timeout` | nothing came back within `probeTimeout` seconds (e.g. `DROP`)        |
+
+`conf/testcases/30-icmp.yaml` is a complete example, and `files/firewall.sh`
+has the rules it tests.
+
+How it works:
+
+- **Sending.** The test case runs `ping -n -c 1 -W <probeTimeout>` (plus `-6`
+  for IPv6 and `-I <source>` for a `source`), which busybox ping and iputils
+  ping both understand. As with ncat, the script decides when the probe is
+  over. Set `ping:` in `testsuite.yaml` to use another ping command.
+- **Telling a reject from a timeout.** Busybox ping (OpenWRT's) prints nothing
+  when an ICMP error comes back, exactly as when nothing comes back. Instead,
+  the test case reads the kernel's count of ICMP "destination unreachable"
+  messages received in the sender's namespace (`/proc/net/snmp` or
+  `/proc/net/snmp6`) before and during the probe. If the count goes up, the
+  probe was rejected. The count is per network namespace. For a test network
+  only the probe's own traffic arrives there, so this is reliable. For pings
+  from `main`, any unrelated ICMP error the device receives during the probe
+  would also count as a reject.
+- **`expectSource`.** A ping has no listener to report where it came from, so
+  the source is checked where the echo request arrives. For an `accept` probe
+  with `expectSource`, the destination must be an address of a test network.
+  For the length of the probe, the test case adds an nftables table with a set
+  to that network's namespace (never to the device's firewall). The set
+  records the source of every echo request to the destination. This needs
+  `nft` on the device. If an echo reply comes back but no request arrived
+  there (something else on the way answered it), the probe fails with
+  `got accept from an unknown address`. As for `tcp` and `udp`, `expectSource`
+  is ignored on `reject` and `timeout` probes.
+- Pings from `main` need the device's firewall to let the echo replies back
+  in (its `INPUT` chain), as for any other traffic from the router itself.
+
+`icmp` probes must be unicast: `broadcast`, `multicast` and `ttl` are refused,
+as is a `port`.
+
+### The device itself: `network: main`
+
+`network: main` stands for the device's own network namespace (where its real
+interfaces and services are) instead of a test network. Because of that, no
+configured network may be called `main`.
+
+- A **listener** in `main` checks traffic addressed to the router itself (the
+  `INPUT` chain), e.g. a broadcast from a test network.
+- A **probe** from `main` checks traffic sent by the router (the `OUTPUT`
+  chain), e.g. a broadcast into a test network.
+
+Listeners in `main` share the device's ports with its own services, so pick
+ports that nothing on the device uses: if a service already listens on the
+port, the listener's ncat cannot start and the test case stops with an error. A
+`host` on a `main` listener or a `source` on a `main` probe can be any of the
+device's addresses; they are not checked against the configuration.
+
+When the device's firewall drops a probe sent from `main`, ncat fails with
+"Operation not permitted". The scripts count this as `timeout`, the same as a
+drop anywhere else.
+
+### Broadcast
+
+Broadcast probes send a UDP datagram to a broadcast address. A destination of
+`255.255.255.255` is a broadcast automatically. For a subnet broadcast address
+(e.g. `10.10.1.255`) set `type: broadcast`:
+
+```yaml
+listeners:
+  - network: main             # the router itself
+    protocol: udp
+    port: 9999
+  - network: lan              # the test network
+    protocol: udp
+    port: 9997
+probe:
+  # A host on lan broadcasts; does the router's INPUT chain let it in?
+  - network: lan
+    destination: 255.255.255.255
+    protocol: udp
+    port: 9999
+    expect: accept
+  # The router broadcasts into lan; does its OUTPUT chain let it out?
+  - network: main
+    type: broadcast
+    destination: 10.10.1.255
+    protocol: udp
+    port: 9997
+    expect: accept
+```
+
+A broadcast datagram never leaves its subnet, so the listener must be in
+`main` (for a broadcast from a test network) or in the test network (for a
+broadcast from `main`). Listeners for broadcasts must not have a `host`,
+because a socket bound to a unicast address does not receive broadcasts.
+
+ncat allows broadcasts by itself (`SO_BROADCAST`), so no option is needed
+(the old `netcatBroadcast:` setting is ignored, with a warning). A datagram to
+`255.255.255.255` leaves by the route it matches, normally the network's
+default route; a network without one (`defaultRoute: false`) needs a `source:`
+on the probe. Otherwise ncat fails with "Network unreachable", and the test
+case stops with an error that says so rather than counting it as a reject.
+
+Broadcast and multicast probes must use `udp`, and only `accept` and `timeout`
+can be expected, because nothing answers a broadcast or multicast datagram
+with an error.
+
+### Multicast
+
+Multicast probes check whether multicast traffic passes through the router
+from one test network to another. A destination in `224.0.0.0/4` (or `ff00::/8`)
+makes a probe `multicast`. The receiving test network needs a listener that
+joins the group:
+
+```yaml
+listeners:
+  - network: lan2
+    protocol: udp
+    port: 5000
+    multicastGroup: 239.1.2.3
+probe:
+  - network: lan
+    destination: 239.1.2.3
+    protocol: udp
+    port: 5000
+    expect: accept
+    expectSource: 10.10.1.50
+```
+
+How it works:
+
+- **Joining the group.** ncat cannot join a multicast group, so the test
+  case adds the group to the listener's interface inside its namespace with
+  `ip addr add 239.1.2.3/32 dev eth0 autojoin`, and removes it again at the
+  end. This needs an `ip` that knows the `autojoin` flag (iproute2's `ip-full`
+  or `ip-tiny`; busybox's `ip` does not have it). Multicast listeners must be
+  in a test network, not `main`, and cannot have a `host`.
+- **TTL.** ncat sends multicast with TTL 1 and has no option to change it,
+  and no router forwards TTL 1. For
+  each multicast probe, the test case therefore adds a rule in the *sender's
+  test namespace* (never in the device's firewall) that sets the TTL of the
+  probe's packets to `ttl:` (default 8). It uses nftables
+  (`ip ttl set` / `ip6 hoplimit set`) if `nft` is installed. Otherwise it
+  falls back to iptables' `TTL` / ip6tables' `HL` target (`kmod-ipt-ipopt`).
+  For the same reason, multicast probes cannot be sent from `main`. To check
+  that the router does not forward TTL-1 multicast, use `ttl: 1` with
+  `expect: timeout`.
+- **Multicast routing is up to you.** The Linux kernel only forwards multicast
+  between interfaces that a multicast routing daemon has set up routes for. A
+  firewall that allows the traffic is not enough. Install and configure one,
+  e.g. `smcroute`, in hooks. Routes have to name the router's ends of the test
+  networks (the `local.ifname` interfaces), which exist only after step 2. So
+  start it in a `setupFirewall` or `beforeTestSuite` hook and stop it in the
+  matching cleanup hook. The example configuration does this with smcroute
+  2.5 (OpenWRT's `smcroute` package) for `conf/testcases/20-multicast.yaml`:
+
+  ```yaml
+  files:
+    - files/smcroute.sh:/tmp/smcroute.sh
+    - files/smcroute.conf:/tmp/nftestsuite-smcroute.conf
+  hooks:
+    beforeNetworkSetup:
+      - apk add smcroute
+      # the package starts its own service, which would hold the kernel's
+      # multicast routing table (only one daemon can have it)
+      - /etc/init.d/smcroute disable; /etc/init.d/smcroute stop
+    beforeTestSuite:
+      - sh /tmp/smcroute.sh start
+    afterTestSuite:
+      - sh /tmp/smcroute.sh stop
+  ```
+
+  `files/smcroute.sh` runs a private `smcrouted -N -i nftestsuite-smcroute`
+  (multicast routing only on the interfaces that `files/smcroute.conf` lists),
+  stops one left over from an earlier run, and checks that it came up, since
+  smcrouted detaches before it sets up routing. `files/smcroute.conf` holds the
+  routes (`mroute from testwan source 1.2.3.5 group 239.1.2.3 to testlan`).
+  The firewall must allow the stream too (see `files/firewall.sh`). If the
+  device already runs smcroute or igmpproxy for real interfaces, configure
+  that instance instead. Without multicast routing, every multicast probe
+  times out.
+
+### IPv6
+
+IPv6 is tested the same way as IPv4, and the two can be mixed freely in the
+same test case: a probe is IPv4 or IPv6 depending on its `destination`. The
+example test cases follow each IPv4 probe with its IPv6 counterpart.
+
+- **Addresses.** Give a network IPv6 addresses (with a prefix length) in its
+  `local.ipaddress` and `remote.ipaddress` lists, next to or instead of IPv4
+  ones. The namespace gets an IPv6 default route via the device's IPv6
+  address on the link. The example uses a ULA prefix (`fd00:10:1::/64`) for
+  lan and the documentation prefix (`2001:db8:1:2::/64`) for wan.
+- **No duplicate address detection.** IPv6 addresses are added with `nodad`,
+  and DAD is turned off on the test interfaces (`accept_dad=0`) before they
+  come up, so their link-local addresses are usable at once too. Otherwise
+  the addresses are "tentative" for a second or two after setup, during which
+  the device cannot resolve the namespaces' addresses and the first IPv6
+  probes time out.
+- **Probes.** A probe's `source` and `expectSource` must be the same family
+  as its `destination`, and a test network must have an address of that
+  family to send from (both are checked when the configuration is loaded).
+  Without NAT, an IPv6 probe arrives from the address it was sent from; when
+  a network has several, set `source:` so that `expectSource` knows which.
+- **Listeners.** A listener with a `host` (or `multicastGroup`) listens on
+  that address's family only. A listener without one listens on IPv4 and
+  IPv6 at once (one ncat opens both sockets); before the probes run, the test
+  case waits for the families that the test case's probes of the same
+  protocol use, limited to those its network has addresses in.
+- **ncat.** The same ncat handles both families, picking the family from the
+  address. (The old `netcat6:` setting is ignored, with a warning.)
+- **Rejects.** A TCP reset counts as `reject`, as does an ICMPv6 "destination
+  unreachable" (ncat reports "Permission denied" for "administratively
+  prohibited", e.g. `ip6tables ... -j REJECT --reject-with icmp6-adm-prohibited`).
+  [ICMP](#icmp-ping) probes ping with `-6`.
+- **The firewall.** IPv6 has its own rules (ip6tables, or the `ip6` / `inet`
+  families in nftables), so a test of both families tests both rule sets.
+  The device must forward IPv6 (`net.ipv6.conf.all.forwarding=1`, the
+  OpenWRT default), and an IPv6 firewall must let neighbour discovery
+  through (RFC 4890), or nothing works at all. `files/firewall.sh` shows a
+  minimal IPv6 rule set without NAT.
+- **Broadcast and multicast.** IPv6 has no broadcast. Multicast to `ff00::/8`
+  groups works the same way as for IPv4 (joining the group with a `/128`
+  `autojoin` address, raising the hop limit), but routing it needs IPv6
+  multicast routes in your routing daemon. The example multicast test case
+  and `files/smcroute.conf` are IPv4 only.
 
 Test cases run in alphabetical order of their file names, so prefix them with
 numbers (`10-lan-to-wan.yaml`, `20-port-forwards.yaml`, …) to control the order.
@@ -134,27 +432,50 @@ test case error, and the remaining tests are counted as not run.
 Listeners are stopped at the end of every test case, whether it passed, failed
 or was interrupted.
 
-### netcat
+### ncat
 
-Listeners and probes use netcat (`nc` by default, set `netcat:` in
-`testsuite.yaml` to change it). OpenWRT's busybox `nc` lacks UDP and reliable
-listen support, so install a full netcat, e.g. with a `beforeNetworkSetup` hook
-(`apk add netcat`). The scripts use only the common options (`-l -p`, `-s`,
-`-u`, `-w`, `-v`, `-n`) and identify a refused or unreachable connection from
-netcat's error message, so other netcat variants should work too. `-n` is
-always used so netcat never tries DNS: inside a test network namespace the
-device's DNS resolver is unreachable, and each lookup would stall for seconds.
+Listeners and probes use **ncat**, the netcat from Nmap (OpenWRT's `ncat`
+package; set `netcat:` in `testsuite.yaml` if it is not on the `PATH` as
+`ncat`). Other netcats will not do: each test case checks that
+`<netcat> --version` says `Ncat`, and stops with an error otherwise.
 
-The scripts don't rely on netcat to decide when a probe is over, since variants
-disagree (some keep an idle connection open forever after their input ends).
-Instead, a probe ends as soon as its token reaches a listener, netcat exits by
-itself, or `probeTimeout` plus half a second has passed, and any netcat still
-running is then stopped.
+- **Listeners.** Each listener is one `ncat -k -n -v -l [-u] [host] port
+  --sh-exec RECORDER` that runs for the whole test case. `-k` keeps it
+  listening after a connection (TCP) or sender (UDP), instead of exiting or,
+  for UDP, locking onto the first sender. For every connection, ncat runs the
+  recorder, a one-line shell command that reads the first line (the probe's
+  token) and appends it, with the sender's address from `NCAT_REMOTE_ADDR`,
+  to the listener's record file. That is how `accept` and `expectSource` are
+  decided. `-v` messages go to a log that is shown when a listener cannot
+  start.
+- **Probes.** TCP probes run `echo <token> | ncat -n -v -w <probeTimeout>
+  [-s source] destination port`, which quits once the token is sent. UDP
+  probes add `-u`, and keep ncat's input open until the probe is over,
+  because ncat only notices an ICMP error (a reject) while it is still
+  running. ncat's messages tell the outcomes apart: `Connected to` (TCP:
+  the connection was made), `Connection refused.` (a TCP reset, or ICMP port
+  unreachable), `Host is unreachable.` (e.g. ICMP admin prohibited),
+  `Permission denied.` (ICMPv6 admin prohibited) and `TIMEOUT.` (no answer).
+  A `source:` that ncat cannot bind to stops the test case with an error,
+  rather than counting as a reject.
+- **No DNS.** `-n` is always used, so ncat never tries DNS: inside a test
+  network namespace the device's DNS resolver is unreachable, and a lookup
+  would stall for seconds.
+- **Timing.** The scripts decide when a probe is over: as soon as its token
+  reaches a listener, ncat exits by itself, or `probeTimeout` plus half a
+  second has passed. The default `probeTimeout` is 2 seconds, because an
+  ICMPv6 error is sometimes only sent for the retransmitted TCP SYN, about a
+  second after the first.
+- **Cleanup.** A recorder keeps running while its connection is open, even
+  after its ncat has been stopped. At the end of a test case, everything
+  whose command line names one of the test case's record files is killed with
+  `pkill` (OpenWRT's `procps-ng-pkill` package; without it the scripts look
+  through `/proc` instead).
 
-**UDP caveat:** UDP has no connection, so `accept` and `timeout` are reliable,
-but `reject` (ICMP port unreachable) is only detected if your netcat prints an
-error for it. OpenBSD netcat, for example, exits silently, so a rejected UDP
-probe would be reported as `timeout`.
+**UDP rejects** are detected from the ICMP error that a closed port or a
+`REJECT` sends back. The kernel rate-limits ICMP errors, so a long burst of
+rejected UDP probes to one host could see some of them reported as `timeout`
+(ten in a row were fine in testing).
 
 ## Requirements
 
@@ -169,8 +490,17 @@ On the device (OpenWRT):
 - SSH access as `root` (or another user able to manage network namespaces),
   either with an SSH key or a password
 - An `ip` command with network namespace support (`ip netns`), the
-  `kmod-veth` kernel module and a full netcat (see above). These can be
-  installed by a `beforeNetworkSetup` hook, as in the example configuration.
+  `kmod-veth` kernel module and ncat (`ncat`, which pulls in `libpcap1`; see
+  [ncat](#ncat)), plus `pkill` (`procps-ng-pkill`) for the cleanup. These can
+  be installed by a `beforeNetworkSetup` hook, as in the example
+  configuration.
+- For [ICMP](#icmp-ping) probes: `ping` (busybox's is enough), plus `nft` for
+  `expectSource` on them.
+- For [IPv6](#ipv6): `ip6tables` (`ip6tables-nft`) if the firewall script
+  uses it.
+- For [multicast](#multicast) probes only: an `ip` with the `autojoin` address
+  flag (`ip-full` or `ip-tiny`), `nft` or iptables with the `TTL` target, and a
+  multicast routing daemon such as `smcroute`.
 
 SFTP is **not** needed: files are copied over a plain SSH session, which works
 with OpenWRT's default dropbear SSH server.

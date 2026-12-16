@@ -1,0 +1,42 @@
+testcase:
+
+  # Multicast from the wan network into the lan network.  This needs:
+  #   - multicast routing: smcrouted, started by the beforeTestSuite hook
+  #     (files/smcroute.sh) with the route in files/smcroute.conf
+  #     (239.1.2.3 from 1.2.3.5 on testwan to testlan);
+  #   - a firewall rule allowing 239.1.2.3 udp/5000 from testwan to testlan
+  #     (files/firewall.sh).
+  # See README.md, "Multicast".
+
+  # Both listeners join 239.1.2.3 in lan; only port 5000 is allowed through.
+  listeners:
+    - network: lan
+      protocol: udp
+      port: 5000
+      multicastGroup: 239.1.2.3
+    - network: lan
+      protocol: udp
+      port: 5001
+      multicastGroup: 239.1.2.3
+
+  probe:
+    # Routed and allowed: arrives unchanged from the wan host (no NAT)
+    - network: wan
+      destination: 239.1.2.3
+      protocol: udp
+      port: 5000
+      expect: accept
+      expectSource: 1.2.3.5
+    # Routed, but the firewall does not allow this port
+    - network: wan
+      destination: 239.1.2.3
+      protocol: udp
+      port: 5001
+      expect: timeout
+    # Allowed, but sent with TTL 1, which a router must not forward
+    - network: wan
+      destination: 239.1.2.3
+      protocol: udp
+      port: 5000
+      ttl: 1
+      expect: timeout

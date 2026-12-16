@@ -22,13 +22,34 @@ HOOK_NAMES = SETUP_HOOKS + CLEANUP_HOOKS
 IFNAME_MAX_LEN = 15  # Linux IFNAMSIZ - 1
 DEFAULT_REMOTE_IFNAME = "eth0"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_KNOWN_KEYS = {"host", "port", "username", "password", "preventCleanup", "netcat", "probeTimeout",
+_KNOWN_KEYS = {"host", "port", "username", "password", "preventCleanup", "netcat", "ping", "probeTimeout",
                "networks", "files", "hooks"}
-_LISTENER_KEYS = {"network", "host", "protocol", "port"}
-_PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect"}
-PROTOCOLS = ("tcp", "udp")
+# Settings of earlier versions that ncat made unnecessary: accepted with a
+# warning, and ignored.
+_RETIRED_KEYS = {
+    "netcat6": "ncat handles IPv6 itself, so the 'netcat' command is used for IPv6 too",
+    "netcatBroadcast": "ncat allows broadcasts by itself",
+}
+DEFAULT_NETCAT = "ncat"
+DEFAULT_PROBE_TIMEOUT = 2
+_LISTENER_KEYS = {"network", "host", "protocol", "port", "multicastGroup"}
+_PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect", "expectSource", "type", "ttl"}
+PROTOCOLS = ("tcp", "udp")  # listeners
+# Probes can also ping: "icmp" sends an ICMP echo request (no port, no
+# listener: the destination's kernel answers it).
+PROBE_PROTOCOLS = PROTOCOLS + ("icmp",)
 RESERVED_TESTCASE_NAME = "testcase-functions"  # testcase-functions.sh is the shared library
 EXPECTATIONS = ("accept", "reject", "timeout")
+# Probe types.  Broadcast and multicast probes are UDP only and cannot be
+# "reject"ed: nothing answers a broadcast or multicast datagram with an error.
+# (Unicast UDP can: ncat reports the ICMP error that a REJECT, or a closed
+# port, sends back.)
+PROBE_TYPES = ("unicast", "broadcast", "multicast")
+CAST_EXPECTATIONS = ("accept", "timeout")
+DEFAULT_MULTICAST_TTL = 8
+# Listeners and probes with "network: main" run in the device's own network
+# namespace rather than in one of the test networks.
+MAIN_NETWORK = "main"
 
 IPInterface = ipaddress.IPv4Interface | ipaddress.IPv6Interface
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -56,10 +77,11 @@ class FileCopy:
 
 @dataclass(frozen=True)
 class Listener:
-    network: str
+    network: str  # a test network's name, or MAIN_NETWORK
     protocol: str
     port: int
     host: IPAddress | None
+    multicast_group: IPAddress | None = None
 
 
 @dataclass(frozen=True)
@@ -67,9 +89,15 @@ class Probe:
     network: str
     destination: IPAddress
     protocol: str
-    port: int
+    port: int | None  # None for icmp
     expect: str
     source: IPAddress | None = None
+    expect_source: IPAddress | None = None
+    type: str = "unicast"
+    ttl: int | None = None  # multicast only: TTL / hop limit to send with
+    # icmp with expectSource only: the test network that has the destination
+    # address, where the echo request's source is checked
+    destination_network: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +121,11 @@ class TestSuiteConfig:
     networks: tuple[Network, ...]
     files: tuple[FileCopy, ...]
     hooks: dict[str, tuple[str, ...]]
+    ping: str = "ping"
+
+    def network(self, name: str) -> Network | None:
+        """The test network with this name (None for MAIN_NETWORK or an unknown name)."""
+        return next((n for n in self.networks if n.name == name), None)
 
 
 def _load_yaml(path: Path) -> Any:
@@ -147,13 +180,16 @@ def _parse_network(raw: Any, index: int) -> Network:
     where = f"networks[{index}]"
     _expect(raw, dict, where)
     name = _check_name(raw.get("name"), f"{where}.name")
+    if name == MAIN_NETWORK:
+        raise ConfigError(f"{where}.name: {MAIN_NETWORK!r} is reserved for the device's own network "
+                          "(used as 'network: main' in test cases)")
     local = _expect(raw.get("local"), dict, f"{where}.local")
     remote = _expect(raw.get("remote") or {}, dict, f"{where}.remote")
     remote_ifname = _check_ifname(remote.get("ifname", DEFAULT_REMOTE_IFNAME), f"{where}.remote.ifname")
     if remote_ifname == "lo":
         raise ConfigError(f"{where}.remote.ifname: 'lo' is reserved for the namespace's loopback interface")
     default_route = _expect(remote.get("defaultRoute", True), bool, f"{where}.remote.defaultRoute")
-    return Network(
+    net = Network(
         name=name,
         local_ifname=_check_ifname(local.get("ifname"), f"{where}.local.ifname"),
         local_addresses=_parse_addresses(local.get("ipaddress"), f"{where}.local.ipaddress"),
@@ -161,6 +197,15 @@ def _parse_network(raw: Any, index: int) -> Network:
         remote_addresses=_parse_addresses(remote.get("ipaddress"), f"{where}.remote.ipaddress"),
         default_route=default_route,
     )
+    # The namespace's default route (one per address family) goes via the
+    # device's address of the same family on the link.
+    for version in (4, 6):
+        if (any(a.version == version for a in net.remote_addresses)
+                and not any(a.version == version for a in net.local_addresses)):
+            log.warning("%s: network %r has IPv%d addresses inside its namespace but none on the device side "
+                        "(local.ipaddress), so its IPv%d traffic can only reach its own subnet",
+                        where, name, version, version)
+    return net
 
 
 def _resolve_source(source: str, config_dir: Path) -> Path:
@@ -220,7 +265,11 @@ def load_config(path: Path) -> TestSuiteConfig:
     doc = _expect(_load_yaml(path), dict, str(path))
     raw = _expect(doc.get("testsuite"), dict, "testsuite")
     for key in sorted(set(raw) - _KNOWN_KEYS):
-        log.warning("Ignoring unknown configuration key testsuite.%s", key)
+        if key in _RETIRED_KEYS:
+            log.warning("Ignoring testsuite.%s, which is no longer used: %s. Remove it from %s",
+                        key, _RETIRED_KEYS[key], path)
+        else:
+            log.warning("Ignoring unknown configuration key testsuite.%s", key)
 
     host = _expect(raw.get("host"), str, "host")
     port = _expect(raw.get("port", 22), int, "port")
@@ -231,7 +280,7 @@ def load_config(path: Path) -> TestSuiteConfig:
     networks = tuple(_parse_network(n, i) for i, n in enumerate(_expect(raw.get("networks") or [], list, "networks")))
     _check_unique(networks)
 
-    probe_timeout = _expect(raw.get("probeTimeout", 1), int, "probeTimeout")
+    probe_timeout = _expect(raw.get("probeTimeout", DEFAULT_PROBE_TIMEOUT), int, "probeTimeout")
     if isinstance(probe_timeout, bool) or probe_timeout < 1:
         raise ConfigError("probeTimeout: must be a whole number of seconds, at least 1")
 
@@ -245,7 +294,8 @@ def load_config(path: Path) -> TestSuiteConfig:
         username=_expect(raw.get("username", "root"), str, "username"),
         password=password,
         prevent_cleanup=_expect(raw.get("preventCleanup", False), bool, "preventCleanup"),
-        netcat=_expect(raw.get("netcat", "nc"), str, "netcat"),
+        netcat=_expect(raw.get("netcat", DEFAULT_NETCAT), str, "netcat"),
+        ping=_expect(raw.get("ping", "ping"), str, "ping"),
         probe_timeout=probe_timeout,
         networks=networks,
         files=files,
@@ -278,11 +328,26 @@ def _parse_ip(value: Any, where: str) -> IPAddress:
         raise ConfigError(f"{where}: {e}") from e
 
 
-def _parse_network_ref(value: Any, networks: dict[str, Network], where: str) -> Network:
+def _parse_network_ref(value: Any, networks: dict[str, Network], where: str) -> Network | None:
+    """Resolve a test case's network: a configured test network, or None for
+    MAIN_NETWORK (the device's own network namespace)."""
     _expect(value, str, where)
+    if value == MAIN_NETWORK:
+        return None
     if value not in networks:
-        raise ConfigError(f"{where}: unknown network {value!r}; configured networks are {', '.join(networks) or 'none'}")
+        raise ConfigError(f"{where}: unknown network {value!r}; configured networks are "
+                          f"{', '.join(networks) or 'none'} (or {MAIN_NETWORK!r} for the device itself)")
     return networks[value]
+
+
+def _check_own_address(addr: IPAddress, net: Network | None, where: str, purpose: str) -> None:
+    """Check that a test network's namespace has the address (nothing is
+    known about the device's own addresses, so anything goes in main)."""
+    if net is not None and addr not in {a.ip for a in net.remote_addresses}:
+        raise ConfigError(
+            f"{where}: {addr} is not one of the addresses of network {net.name!r} "
+            f"({', '.join(str(a.ip) for a in net.remote_addresses) or 'none'}), so {purpose}"
+        )
 
 
 def _warn_unknown(raw: dict, known: set[str], where: str) -> None:
@@ -294,20 +359,34 @@ def _parse_listener(raw: Any, networks: dict[str, Network], where: str) -> Liste
     _expect(raw, dict, where)
     _warn_unknown(raw, _LISTENER_KEYS, where)
     net = _parse_network_ref(raw.get("network"), networks, f"{where}.network")
+    protocol = _parse_choice(raw.get("protocol"), PROTOCOLS, f"{where}.protocol")
     host = None
     if raw.get("host") is not None:
         host = _parse_ip(raw["host"], f"{where}.host")
-        if host not in {a.ip for a in net.remote_addresses}:
-            raise ConfigError(
-                f"{where}.host: {host} is not one of the addresses of network {net.name!r} "
-                f"({', '.join(str(a.ip) for a in net.remote_addresses) or 'none'}), so nothing could bind to it"
-            )
+        _check_own_address(host, net, f"{where}.host", "nothing could bind to it")
+    group = None
+    if raw.get("multicastGroup") is not None:
+        group = _parse_ip(raw["multicastGroup"], f"{where}.multicastGroup")
+        if not group.is_multicast:
+            raise ConfigError(f"{where}.multicastGroup: {group} is not a multicast address")
+        if protocol != "udp":
+            raise ConfigError(f"{where}.multicastGroup: multicast listeners must use protocol udp")
+        if net is None:
+            raise ConfigError(f"{where}.multicastGroup: multicast listeners must be in a test network, "
+                              f"not in {MAIN_NETWORK!r} (joining the group would change the device's interfaces)")
+        if host is not None:
+            raise ConfigError(f"{where}: a multicast listener cannot have a host: a socket bound to {host} "
+                              "would not receive the group's packets")
     return Listener(
-        network=net.name,
-        protocol=_parse_choice(raw.get("protocol"), PROTOCOLS, f"{where}.protocol"),
+        network=MAIN_NETWORK if net is None else net.name,
+        protocol=protocol,
         port=_parse_port(raw.get("port"), f"{where}.port"),
         host=host,
+        multicast_group=group,
     )
+
+
+_LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 
 
 def _parse_probe(raw: Any, networks: dict[str, Network], where: str) -> Probe:
@@ -317,18 +396,90 @@ def _parse_probe(raw: Any, networks: dict[str, Network], where: str) -> Probe:
     source = None
     if raw.get("source") is not None:
         source = _parse_ip(raw["source"], f"{where}.source")
-        if source not in {a.ip for a in net.remote_addresses}:
+        _check_own_address(source, net, f"{where}.source", "no probe could be sent from it")
+    destination = _parse_ip(raw.get("destination"), f"{where}.destination")
+    protocol = _parse_choice(raw.get("protocol"), PROBE_PROTOCOLS, f"{where}.protocol")
+    family = f"IPv{destination.version}"
+    if source is not None and source.version != destination.version:
+        raise ConfigError(f"{where}.source: {source} and the destination {destination} are not the same "
+                          "address family (IPv4 and IPv6 probes are separate probes)")
+    if net is not None and not any(a.version == destination.version for a in net.remote_addresses):
+        raise ConfigError(f"{where}.network: network {net.name!r} has no {family} address, so it cannot send "
+                          f"to {destination} (add one to its remote ipaddress list in testsuite.yaml)")
+
+    # The type defaults to what the destination address says it is; only a
+    # subnet broadcast address (e.g. 10.0.0.255) needs "type: broadcast".
+    if raw.get("type") is None:
+        if destination.is_multicast:
+            kind = "multicast"
+        elif destination == _LIMITED_BROADCAST:
+            kind = "broadcast"
+        else:
+            kind = "unicast"
+    else:
+        kind = _parse_choice(raw["type"], PROBE_TYPES, f"{where}.type")
+    if kind == "multicast" and not destination.is_multicast:
+        raise ConfigError(f"{where}.destination: {destination} is not a multicast address")
+    if kind != "multicast" and destination.is_multicast:
+        raise ConfigError(f"{where}.destination: {destination} is a multicast address, but the probe has type {kind}")
+    if kind == "broadcast" and destination.version != 4:
+        raise ConfigError(f"{where}.destination: broadcast probes need an IPv4 address (IPv6 has no broadcast)")
+    if kind != "unicast" and protocol != "udp":
+        raise ConfigError(f"{where}.protocol: {kind} probes must use protocol udp")
+
+    port = None
+    if protocol == "icmp":
+        if raw.get("port") is not None:
+            raise ConfigError(f"{where}.port: icmp probes have no port (they send an ICMP echo request)")
+    else:
+        port = _parse_port(raw.get("port"), f"{where}.port")
+
+    expect = _parse_choice(raw.get("expect"), CAST_EXPECTATIONS if kind != "unicast" else EXPECTATIONS,
+                           f"{where}.expect")
+
+    ttl = None
+    if raw.get("ttl") is not None:
+        if kind != "multicast":
+            raise ConfigError(f"{where}.ttl: only multicast probes can set a TTL")
+        ttl = raw["ttl"]
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or not 1 <= ttl <= 255:
+            raise ConfigError(f"{where}.ttl: expected a number between 1 and 255, got {ttl!r}")
+    elif kind == "multicast":
+        ttl = DEFAULT_MULTICAST_TTL
+    if kind == "multicast" and net is None:
+        raise ConfigError(f"{where}.network: multicast probes must be sent from a test network, not from "
+                          f"{MAIN_NETWORK!r} (raising their TTL needs a firewall rule in the sender's namespace)")
+
+    expect_source = None
+    if raw.get("expectSource") is not None:
+        expect_source = _parse_ip(raw["expectSource"], f"{where}.expectSource")
+        if expect_source.version != destination.version:
+            raise ConfigError(f"{where}.expectSource: {expect_source} and the destination {destination} "
+                              "are not the same address family")
+
+    # An echo request's source is checked where it arrives: in the namespace
+    # of the test network that has the destination address (there is no
+    # listener to ask).  expectSource is ignored unless the probe expects
+    # accept, as for tcp and udp, so it only matters then.
+    destination_network = None
+    if protocol == "icmp" and expect_source is not None and expect == "accept":
+        dest_net = next((n for n in networks.values() if destination in {a.ip for a in n.remote_addresses}), None)
+        if dest_net is None:
             raise ConfigError(
-                f"{where}.source: {source} is not one of the addresses of network {net.name!r} "
-                f"({', '.join(str(a.ip) for a in net.remote_addresses) or 'none'}), so no probe could be sent from it"
-            )
+                f"{where}.expectSource: for an icmp probe, the destination {destination} must be one of a test "
+                "network's addresses (the echo request's source is checked in that network's namespace)")
+        destination_network = dest_net.name
     return Probe(
-        network=net.name,
+        network=MAIN_NETWORK if net is None else net.name,
         source=source,
-        destination=_parse_ip(raw.get("destination"), f"{where}.destination"),
-        protocol=_parse_choice(raw.get("protocol"), PROTOCOLS, f"{where}.protocol"),
-        port=_parse_port(raw.get("port"), f"{where}.port"),
-        expect=_parse_choice(raw.get("expect"), EXPECTATIONS, f"{where}.expect"),
+        destination=destination,
+        protocol=protocol,
+        port=port,
+        expect=expect,
+        expect_source=expect_source,
+        type=kind,
+        ttl=ttl,
+        destination_network=destination_network,
     )
 
 

@@ -1,0 +1,121 @@
+testcase:
+
+  # Listeners are started (with ncat) before any probe runs and are stopped when
+  # the test case ends.  'host' optionally binds the listener to one address
+  # of the network; otherwise it listens on all of them.  'network: main' is
+  # the device itself (its own network namespace) instead of a test network.
+  # 'multicastGroup: 239.1.2.3' makes a UDP listener's network join that
+  # multicast group (see README.md, "Multicast").
+  #
+  # IPv4 and IPv6 can be tested side by side.  A listener without a host
+  # listens on IPv4 and IPv6 alike (if its network has addresses of both and
+  # this test case has probes of both), so the tcp/22 listener below serves
+  # the IPv4 and the IPv6 probes.  A listener with a host only listens on that
+  # address, so IPv6 needs listeners of its own (tcp/80 and tcp/443).
+  listeners:
+    - network: wan
+      protocol: tcp
+      port: 22
+    - network: wan
+      host: 1.2.3.5
+      protocol: tcp
+      port: 80
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 80
+    - network: wan
+      host: 1.2.3.5
+      protocol: tcp
+      port: 443
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 443
+
+  # Probes run in order.  Each sends from the given network to the
+  # destination and checks the outcome:
+  #   accept  - the probe reached one of the listeners above
+  #   reject  - the connection was refused (TCP RST or ICMP unreachable)
+  #   timeout - no answer at all, e.g. a DROP rule
+  # Optional keys:
+  #   source       - which of the network's addresses to send from
+  #   expectSource - an accepted probe must arrive from this address, e.g.
+  #                  the router's address after SNAT/MASQUERADE (ignored for
+  #                  reject and timeout probes)
+  #   type         - unicast (default), broadcast or multicast.  Destination
+  #                  255.255.255.255 is a broadcast and 224.0.0.0/4 multicast
+  #                  automatically; a subnet broadcast such as 10.10.1.255
+  #                  needs 'type: broadcast'.  Broadcast and multicast probes
+  #                  are UDP only and expect accept or timeout.
+  #   ttl          - multicast only: TTL to send with (default 8)
+  #
+  # A probe is IPv4 or IPv6 depending on its destination; its source and
+  # expectSource must be the same family.  Each IPv4 probe below is followed by
+  # its IPv6 counterpart.  IPv6 is not NATed by files/firewall.sh, so an IPv6
+  # probe arrives from the lan address it was sent from.
+  probe:
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 22
+      expect: accept
+      expectSource: 1.2.3.4
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 22
+      expect: accept
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 80
+      expect: accept
+      expectSource: 1.2.3.4
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 80
+      expect: accept
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 1234        # nothing listens here, so the wan host itself refuses it
+      expect: reject
+      expectSource: 1.2.3.4
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 1234
+      expect: reject
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 25          # IPv6 only: the firewall itself refuses it (ip6tables REJECT)
+      expect: reject
+    - network: lan
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 445        # iptables DROP
+      expect: timeout
+      expectSource: 1.2.3.4
+    - network: lan
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 445         # ip6tables DROP
+      expect: timeout
+    - network: lan
+      source: 10.10.1.51
+      destination: 1.2.3.5
+      protocol: tcp
+      port: 443
+      expect: accept
+      expectSource: 1.2.3.4
+    - network: lan
+      source: fd00:10:1::51
+      destination: 2001:db8:1:2::5
+      protocol: tcp
+      port: 443
+      expect: accept
+      expectSource: fd00:10:1::51   # no NAT for IPv6: the address it was sent from
+
