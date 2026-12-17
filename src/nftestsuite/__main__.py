@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
-from .config import ConfigError, TestSuiteConfig, load_config, load_testcases
+from .config import ConfigError, TestSuiteConfig, load_config, load_testcases, select_testcases
 from .exitcodes import ExitCode, describe
 from .remote import CLEANUP_RUN, TESTSUITE_RUN, Device, RemoteError, RemoteRun
 from .scriptgen import (
@@ -57,6 +57,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                         help="test suite configuration (default: %(default)s)")
     parser.add_argument("-t", "--testcases", type=Path,
                         help="test case directory (default: 'testcases' next to the config file)")
+    parser.add_argument("--tests", action="append", metavar="LIST",
+                        help="run only these test cases: a comma-separated list of test case names (NAME runs "
+                             "NAME.yaml from the test case directory) and/or paths to test case files (any "
+                             "entry containing a '/', e.g. ./mine.yaml); may be given more than once")
     parser.add_argument("-o", "--output", type=Path, default=Path("build/testsuite.sh"),
                         help="where to write the generated script locally (default: %(default)s); "
                              "the device output is saved alongside it with a .log suffix, and the test case "
@@ -81,6 +85,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("-x/--stop-on-failure cannot be used with --cleanup, which runs no tests")
         if args.testcases is not None:
             parser.error("-t/--testcases cannot be used with --cleanup, which runs no tests")
+        if args.tests is not None:
+            parser.error("--tests cannot be used with --cleanup, which runs no tests")
     return args
 
 
@@ -200,7 +206,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cleanup:
             # The test cases play no part in the cleanup
             return cleanup(args, config)
-        testcases = load_testcases(args.testcases or config.path.parent / "testcases", config)
+        source_dir = args.testcases or config.path.parent / "testcases"
+        if args.tests is not None:
+            testcases = select_testcases(args.tests, source_dir, config)
+        else:
+            testcases = load_testcases(source_dir, config)
     except ConfigError as e:
         log.error("Configuration error: %s", e)
         return ExitCode.CONFIG_ERROR

@@ -1,0 +1,89 @@
+testcase:
+
+  # UDP broadcasts between the router and the lan network.  A broadcast
+  # datagram never leaves its subnet, so these probes test the router's own
+  # chains (network "main" is the router itself):
+  #   main -> lan   the router's OUTPUT chain (policy ACCEPT in files/firewall.sh)
+  #   lan  -> main  the router's INPUT chain: files/firewall.sh accepts
+  #                 broadcasts from testlan on udp/9999 and rejects them on
+  #                 udp/9998
+  # For broadcasts only accept and timeout can be expected: the kernel never
+  # sends an ICMP error about a broadcast datagram, so even a REJECT rule
+  # looks like a DROP to the sender.  See README.md, "Broadcast".
+  #
+  # IPv6 has no broadcast.  For traffic to a group of hosts over IPv6, use
+  # multicast instead (see 20-multicast.yaml for IPv4 multicast).
+
+  # Listeners for broadcasts must not have a host: a socket bound to a unicast
+  # address (e.g. 10.10.1.50) does not receive datagrams sent to a broadcast
+  # address.  The ports are arbitrary; the listeners in "main" share the
+  # router's ports with its own services, so they use ports that nothing on
+  # the router listens on.
+  listeners:
+    - network: lan                # the test network
+      protocol: udp
+      port: 9997
+    - network: main               # the router itself: accepted by the firewall
+      protocol: udp
+      port: 9999
+    - network: main               # the router itself: rejected by the firewall
+      protocol: udp
+      port: 9998
+
+  probe:
+    # The router broadcasts into lan, from its lan address.  10.10.1.255 is a
+    # subnet broadcast address, so the probe needs "type: broadcast" (only
+    # 255.255.255.255 is recognised as a broadcast by itself).  Don't use
+    # 255.255.255.255 from "main": it would leave by the router's own default
+    # route, not into lan.
+    - network: main
+      type: broadcast
+      destination: 10.10.1.255
+      protocol: udp
+      port: 9997
+      expect: accept
+      expectSource: 10.10.1.1
+
+    # Accept: a host on lan broadcasts to its subnet and to everyone
+    # (255.255.255.255, a broadcast by itself).  The router's INPUT chain
+    # accepts udp/9999 from testlan, so the listener in "main" gets both.
+    - network: lan
+      source: 10.10.1.51
+      type: broadcast
+      destination: 10.10.1.255
+      protocol: udp
+      port: 9999
+      expect: accept
+      expectSource: 10.10.1.51
+    - network: lan
+      destination: 255.255.255.255
+      protocol: udp
+      port: 9999
+      expect: accept
+
+    # Reject: the router's INPUT chain rejects udp/9998 from testlan.  For a
+    # unicast datagram that would send back an ICMP port unreachable (expect:
+    # reject), but no ICMP error is ever sent about a broadcast, so the sender
+    # sees a timeout and the listener in "main" gets nothing.
+    - network: lan
+      type: broadcast
+      destination: 10.10.1.255
+      protocol: udp
+      port: 9998
+      expect: timeout
+    - network: lan
+      destination: 255.255.255.255
+      protocol: udp
+      port: 9998
+      expect: timeout
+
+    # A directed broadcast: a host on wan sends to lan's broadcast address.
+    # The router does not forward directed broadcasts (Linux's bc_forwarding
+    # is off by default), and its FORWARD chain would drop this anyway, so it
+    # never reaches the listener in lan.
+    - network: wan
+      type: broadcast
+      destination: 10.10.1.255
+      protocol: udp
+      port: 9997
+      expect: timeout

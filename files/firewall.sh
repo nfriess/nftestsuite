@@ -52,6 +52,12 @@ iptables -A FORWARD -i testwan -o testlan -s 1.2.3.5 -d 239.1.2.3 -p udp --dport
 iptables -A FORWARD -i testlan -o testwan -p icmp --icmp-type echo-request -j ACCEPT
 iptables -A FORWARD -i testwan -o testlan -p icmp --icmp-type echo-request -j DROP
 iptables -A INPUT -i testwan -p icmp --icmp-type echo-request -j REJECT --reject-with icmp-admin-prohibited
+# Broadcast test (conf/testcases/40-broadcast.yaml): broadcasts from lan to the
+# router are accepted on udp/9999 and rejected on udp/9998.  The kernel never
+# sends an ICMP error about a broadcast, so the REJECT behaves like a DROP:
+# the sender sees nothing (a timeout).
+iptables -A INPUT -i testlan -p udp --dport 9999 -j ACCEPT
+iptables -A INPUT -i testlan -p udp --dport 9998 -j REJECT --reject-with icmp-port-unreachable
 
 iptables -t nat -A POSTROUTING -o testwan -j MASQUERADE
 

@@ -521,3 +521,65 @@ def load_testcases(directory: Path, config: TestSuiteConfig) -> list[TestCase]:
         log.debug("Loaded test case %s: %d listener(s), %d probe(s)", tc.name, len(tc.listeners), len(tc.probes))
     log.info("Loaded %d test case(s) from %s", len(testcases), directory)
     return testcases
+
+
+TESTCASE_SUFFIXES = (".yaml", ".yml")
+
+
+def _resolve_testcase_entry(entry: str, directory: Path) -> Path:
+    """Find the file of one --tests entry.
+
+    An entry containing a '/' is a path to a test case file (absolute, or
+    relative to the current directory), which may be anywhere.  Any other
+    entry is a test case name, looked up in the test case directory: NAME
+    finds NAME.yaml or NAME.yml, and NAME.yaml / NAME.yml finds that file.
+    """
+    if "/" in entry:
+        path = Path(entry).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"--tests: test case file {entry} does not exist")
+        return path
+    if Path(entry).suffix in TESTCASE_SUFFIXES:
+        candidates = [directory / entry]
+    else:
+        candidates = [directory / (entry + suffix) for suffix in TESTCASE_SUFFIXES]
+    for path in candidates:
+        if path.is_file():
+            return path
+    tried = ", ".join(str(p) for p in candidates)
+    raise ConfigError(f"--tests: no test case {entry!r} (tried {tried}); "
+                      f"to use a file outside {directory}, give its path, e.g. ./{entry}"
+                      + ("" if Path(entry).suffix in TESTCASE_SUFFIXES else ".yaml"))
+
+
+def select_testcases(entries: list[str], directory: Path, config: TestSuiteConfig) -> list[TestCase]:
+    """Load and validate only the test cases named by --tests, sorted by name.
+
+    entries are the comma-separated values of every --tests option.  Every
+    entry is resolved and validated before any is used, so one bad entry
+    stops the whole run.  The same file given twice is loaded once; two
+    different files with the same name would overwrite each other on the
+    device and are refused.
+    """
+    names = [e.strip() for value in entries for e in value.split(",")]
+    names = [e for e in names if e]
+    if not names:
+        raise ConfigError("--tests: no test cases given")
+    networks = {net.name: net for net in config.networks}
+    by_name: dict[str, TestCase] = {}
+    for entry in names:
+        path = _resolve_testcase_entry(entry, directory)
+        tc = _parse_testcase(path, networks)
+        other = by_name.get(tc.name)
+        if other is not None:
+            if other.path.resolve() == path.resolve():
+                log.debug("--tests: %s is given more than once; running it once", path)
+                continue
+            raise ConfigError(f"--tests: {other.path} and {path} are both named {tc.name!r}; test cases "
+                              "are stored on the device by name, so their names must differ")
+        by_name[tc.name] = tc
+        log.info("Selected test case %s from %s", tc.name, path)
+        log.debug("Loaded test case %s: %d listener(s), %d probe(s)", tc.name, len(tc.listeners), len(tc.probes))
+    testcases = sorted(by_name.values(), key=lambda t: t.name)
+    log.info("Selected %d test case(s) with --tests", len(testcases))
+    return testcases

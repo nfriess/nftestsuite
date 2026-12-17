@@ -124,8 +124,17 @@ on the device it is in `/tmp/nftestsuite-cleanup.log`.
 
 ## Test cases
 
-Each file in `conf/testcases/` (`*.yaml`) is one test case; see
-`conf/testcases/test1.yaml` for a commented example. A test case has:
+Each file in `conf/testcases/` (`*.yaml` or `*.yml`) is one test case. The
+example configuration has four, all commented:
+
+- `10-basicwan.yaml`: TCP from `lan` to `wan`, accepted (with masquerading
+  checked by `expectSource`), rejected and dropped, over IPv4 and IPv6;
+- `20-multicast.yaml`: multicast from `wan` into `lan` (see [Multicast](#multicast));
+- `30-icmp.yaml`: pings accepted, dropped and rejected (see [ICMP](#icmp-ping));
+- `40-broadcast.yaml`: UDP broadcasts between the router and `lan` (see
+  [Broadcast](#broadcast)).
+
+A test case has:
 
 - **`listeners`**: ncat listeners to start, each in a network's namespace,
   for a protocol (`tcp` or `udp`) and port, optionally bound to one `host`
@@ -283,31 +292,57 @@ drop anywhere else.
 
 Broadcast probes send a UDP datagram to a broadcast address. A destination of
 `255.255.255.255` is a broadcast automatically. For a subnet broadcast address
-(e.g. `10.10.1.255`) set `type: broadcast`:
+(e.g. `10.10.1.255`) set `type: broadcast`. From
+`conf/testcases/40-broadcast.yaml` (the ports are arbitrary):
 
 ```yaml
 listeners:
-  - network: main             # the router itself
-    protocol: udp
-    port: 9999
   - network: lan              # the test network
     protocol: udp
     port: 9997
-probe:
-  # A host on lan broadcasts; does the router's INPUT chain let it in?
-  - network: lan
-    destination: 255.255.255.255
+  - network: main             # the router itself: accepted by the firewall
     protocol: udp
     port: 9999
-    expect: accept
-  # The router broadcasts into lan; does its OUTPUT chain let it out?
+  - network: main             # the router itself: rejected by the firewall
+    protocol: udp
+    port: 9998
+probe:
+  # The router broadcasts into lan, from its lan address: its OUTPUT chain
+  # (policy ACCEPT in files/firewall.sh) lets it out
   - network: main
     type: broadcast
     destination: 10.10.1.255
     protocol: udp
     port: 9997
     expect: accept
+    expectSource: 10.10.1.1
+  # A host on lan broadcasts to everyone: the router's INPUT chain accepts
+  # udp/9999 from testlan
+  - network: lan
+    destination: 255.255.255.255
+    protocol: udp
+    port: 9999
+    expect: accept
+  # ...and rejects udp/9998, which the sender sees as a timeout (see below)
+  - network: lan
+    destination: 255.255.255.255
+    protocol: udp
+    port: 9998
+    expect: timeout
 ```
+
+The matching rules in `files/firewall.sh`:
+
+```sh
+iptables -A INPUT -i testlan -p udp --dport 9999 -j ACCEPT
+iptables -A INPUT -i testlan -p udp --dport 9998 -j REJECT --reject-with icmp-port-unreachable
+```
+
+The test case also sends `lan`'s subnet broadcast (`10.10.1.255`) from `lan`
+to both router ports (with `source: 10.10.1.51` and
+`expectSource: 10.10.1.51` on the accepted one), and from `wan` (a directed
+broadcast: the router does not forward it, because Linux's `bc_forwarding` is
+off by default, and its `FORWARD` chain would drop it anyway).
 
 A broadcast datagram never leaves its subnet, so the listener must be in
 `main` (for a broadcast from a test network) or in the test network (for a
@@ -323,34 +358,37 @@ case stops with an error that says so rather than counting it as a reject.
 
 Broadcast and multicast probes must use `udp`, and only `accept` and `timeout`
 can be expected, because nothing answers a broadcast or multicast datagram
-with an error.
+with an error: the kernel never sends an ICMP error about one, so even a
+`REJECT` rule looks like a `DROP` to the sender (a timeout).
 
 ### Multicast
 
 Multicast probes check whether multicast traffic passes through the router
 from one test network to another. A destination in `224.0.0.0/4` (or `ff00::/8`)
 makes a probe `multicast`. The receiving test network needs a listener that
-joins the group:
+joins the group. From `conf/testcases/20-multicast.yaml`:
 
 ```yaml
 listeners:
-  - network: lan2
+  - network: lan
     protocol: udp
     port: 5000
     multicastGroup: 239.1.2.3
 probe:
-  - network: lan
+  # Routed and allowed: arrives unchanged from the wan host (no NAT)
+  - network: wan
     destination: 239.1.2.3
     protocol: udp
     port: 5000
     expect: accept
-    expectSource: 10.10.1.50
+    expectSource: 1.2.3.5
 ```
 
 How it works:
 
 - **Joining the group.** ncat cannot join a multicast group, so the test
-  case adds the group to the listener's interface inside its namespace with
+  case adds the group to the listener's interface inside its namespace (`eth0`
+  unless the network sets `remote.ifname`) with
   `ip addr add 239.1.2.3/32 dev eth0 autojoin`, and removes it again at the
   end. This needs an `ip` that knows the `autojoin` flag (iproute2's `ip-full`
   or `ip-tiny`; busybox's `ip` does not have it). Multicast listeners must be
@@ -372,7 +410,8 @@ How it works:
   networks (the `local.ifname` interfaces), which exist only after step 2. So
   start it in a `setupFirewall` or `beforeTestSuite` hook and stop it in the
   matching cleanup hook. The example configuration does this with smcroute
-  2.5 (OpenWRT's `smcroute` package) for `conf/testcases/20-multicast.yaml`:
+  2.5 (OpenWRT's `smcroute` package) for `conf/testcases/20-multicast.yaml`
+  (the parts of `conf/testsuite.yaml` that are about smcroute):
 
   ```yaml
   files:
@@ -380,7 +419,7 @@ How it works:
     - files/smcroute.conf:/tmp/nftestsuite-smcroute.conf
   hooks:
     beforeNetworkSetup:
-      - apk add smcroute
+      - apk add ... smcroute    # on the same line as the other packages
       # the package starts its own service, which would hold the kernel's
       # multicast routing table (only one daemon can have it)
       - /etc/init.d/smcroute disable; /etc/init.d/smcroute stop
@@ -404,7 +443,8 @@ How it works:
 
 IPv6 is tested the same way as IPv4, and the two can be mixed freely in the
 same test case: a probe is IPv4 or IPv6 depending on its `destination`. The
-example test cases follow each IPv4 probe with its IPv6 counterpart.
+example test cases `10-basicwan.yaml` and `30-icmp.yaml` follow each IPv4
+probe with its IPv6 counterpart.
 
 - **Addresses.** Give a network IPv6 addresses (with a prefix length) in its
   `local.ipaddress` and `remote.ipaddress` lists, next to or instead of IPv4
@@ -446,19 +486,23 @@ example test cases follow each IPv4 probe with its IPv6 counterpart.
   and `files/smcroute.conf` are IPv4 only.
 
 Test cases run in alphabetical order of their file names, so prefix them with
-numbers (`10-lan-to-wan.yaml`, `20-port-forwards.yaml`, …) to control the order.
+numbers, as the examples do (`10-basicwan.yaml`, `20-multicast.yaml`,
+`30-icmp.yaml`, `40-broadcast.yaml`), to control the order.
 The name `testcase-functions` is reserved for the shared functions file.
 Each probe counts as one **test**. By default every test in every test case is
 run, even after failures: each failure is reported as it happens, and the run
-ends with a summary that counts the tests and lists the failed ones:
+ends with a summary that counts the tests and lists the failed ones. For
+example, with the example test cases, a firewall that rejects tcp/445 instead
+of dropping it and drops tcp/25 over IPv6 instead of rejecting it, and an `ip`
+command that cannot join multicast groups:
 
 ```
-[ ERROR ] ==== Test results: 5 passed, 2 failed, 2 not run (of 9 tests in 4 test cases) ====
+[ ERROR ] ==== Test results: 17 passed, 2 failed, 3 not run (of 22 tests in 3 test cases) ====
 [ ERROR ] Failed tests:
-[ ERROR ]   20-fails: probe 2: lan -> 1.2.3.5 tcp/2222: expected accept, got timeout
-[ ERROR ]   20-fails: probe 3: lan -> 1.2.3.5 tcp/4444: expected timeout, got reject
+[ ERROR ]   10-basicwan: probe 7: lan -> 2001:db8:1:2::5 tcp/25: expected reject, got timeout
+[ ERROR ]   10-basicwan: probe 8: lan -> 1.2.3.5 tcp/445: expected timeout, got reject
 [ ERROR ] Test cases that stopped early because of an error:
-[ ERROR ]   30-error: not all listeners could be started, so no probes were run
+[ ERROR ]   20-multicast: could not join multicast group 239.1.2.3 in lan, so no probes were run
 ```
 
 Tests are "not run" when their test case stopped early because of an error (for
@@ -570,7 +614,7 @@ whose key has *changed* is refused.
 ## Usage
 
 ```sh
-nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-x] [--prevent-cleanup] [-n] [-v]
+nftestsuite [-c CONFIG] [-t TESTCASES] [--tests LIST] [-o OUTPUT] [-x] [--prevent-cleanup] [-n] [-v]
 nftestsuite --cleanup [-c CONFIG] [-o OUTPUT] [-n] [-v]
 ```
 
@@ -578,10 +622,11 @@ nftestsuite --cleanup [-c CONFIG] [-o OUTPUT] [-n] [-v]
 |---------------------|-----------------------------------------------------------------------------|
 | `-c`, `--config`    | Test suite configuration (default `conf/testsuite.yaml`)                    |
 | `-t`, `--testcases` | Test case directory (default: `testcases/` next to the config file)         |
+| `--tests LIST`      | Run only these test cases: a comma-separated list of names and/or file paths (see [Running only some test cases](#running-only-some-test-cases)). May be given more than once. |
 | `-o`, `--output`    | Where to write the generated script (default `build/testsuite.sh`). The test case scripts go in `testcases/` next to it, and the device output is saved next to it with a `.log` suffix. |
 | `-x`, `--stop-on-failure` | Stop at the first failed test (probe) instead of running all the tests |
 | `--prevent-cleanup` | Skip all cleanup at the end of the run and leave the device as it is, for debugging |
-| `--cleanup`         | Run no tests: only clean up what a `--prevent-cleanup` run left behind, using the same configuration. The cleanup script is written next to `--output` as `cleanup.sh`. Cannot be combined with `-x`, `-t` or `--prevent-cleanup`. |
+| `--cleanup`         | Run no tests: only clean up what a `--prevent-cleanup` run left behind, using the same configuration. The cleanup script is written next to `--output` as `cleanup.sh`. Cannot be combined with `-x`, `-t`, `--tests` or `--prevent-cleanup`. |
 | `-n`, `--dry-run`   | Only generate the script; do not connect to the device                      |
 | `-v`, `--verbose`   | Show debug messages, including every command the script runs                |
 
@@ -603,6 +648,49 @@ nftestsuite --prevent-cleanup
 nftestsuite --cleanup
 ```
 
+### Running only some test cases
+
+`--tests` runs only the test cases it lists, instead of every file in the
+test case directory. It takes a comma-separated list; each entry is either:
+
+- a **name** (no `/` in it): `NAME` runs `NAME.yaml` (or `NAME.yml`) from the
+  test case directory (`-t`, default `conf/testcases/`). `NAME.yaml` works too;
+- a **path** (any entry with a `/`): that file, absolute or relative to the
+  current directory, even outside the test case directory. Use `./file.yaml`
+  for a file in the current directory.
+
+```sh
+# One test case from conf/testcases/
+nftestsuite --tests 30-icmp
+nftestsuite --tests 30-icmp.yaml                  # the same
+
+# A file by its path
+nftestsuite --tests $PWD/conf/testcases/30-icmp.yaml
+nftestsuite --tests ~/drafts/new-rule.yaml        # (a file of your own) outside the test case directory
+
+# Several, mixing names and paths (spaces around entries are ignored)
+nftestsuite --tests "10-basicwan, conf/testcases/30-icmp.yaml"
+nftestsuite --tests 10-basicwan --tests 30-icmp   # same as --tests 10-basicwan,30-icmp
+```
+
+A name that is not found is reported with the files that were tried:
+
+```
+[ ERROR ] Configuration error: --tests: no test case 'nosuch' (tried .../conf/testcases/nosuch.yaml, .../conf/testcases/nosuch.yml); to use a file outside .../conf/testcases, give its path, e.g. ./nosuch.yaml
+```
+
+- Every entry is checked before anything runs: a name or file that does not
+  exist, or a test case that fails validation, is a configuration error (exit
+  code 100) and no test case runs.
+- The selected test cases still run in alphabetical order of their names, not
+  in the order given.
+- The same file given more than once runs once. Two *different* files with
+  the same name (e.g. `10-basicwan` from the test case directory and a copy
+  you made, `./10-basicwan.yaml`) are refused, because test cases are stored
+  on the device by name.
+- Only the selected test cases are generated (in `build/testcases/`) and
+  uploaded, and the summary counts only their tests.
+
 ### Output
 
 All messages, both from the program and from the script on the device, use
@@ -616,8 +704,8 @@ Messages from a test case are prefixed with its name, and each probe is
 reported as `PASS` or `FAIL` with the expected and actual outcome:
 
 ```
-[2026-11-25 20:28:26] [ INFO ] [10-basic] PASS probe 1: lan -> 1.2.3.5 tcp/22: expected accept, got accept
-[2026-11-25 20:28:27] [ ERROR ] [30-fails] FAIL probe 1: lan -> 1.2.3.5 tcp/2222: expected accept, got timeout
+[2026-11-25 20:28:26] [ INFO ] [10-basicwan] PASS probe 1: lan -> 1.2.3.5 tcp/22: expected accept from 1.2.3.4, got accept from 1.2.3.4
+[2026-11-25 20:28:31] [ ERROR ] [10-basicwan] FAIL probe 8: lan -> 1.2.3.5 tcp/445: expected timeout, got reject
 ```
 
 Output printed by hook commands is passed through as `INFO` messages.
@@ -662,7 +750,7 @@ failure determines the code.
 
 The generated script can also be run by hand on the device
 (`sh /tmp/nftestsuite.sh`). It uses the same exit codes, and its header
-lists them. So can a single test case (`sh /tmp/testcases/test1.sh`) once the
+lists them. So can a single test case (`sh /tmp/testcases/10-basicwan.sh`) once the
 networks are set up: it exits with 0 (passed), 1 (failed: a probe did not
 behave as expected) or 2 (failed with an error before all probes ran).
 
