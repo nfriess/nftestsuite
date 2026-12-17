@@ -47,7 +47,9 @@ start)
 		sleep 1
 	done
 	echo "smcrouted ($IDENT) is running; multicast routes:"
-	smcroutectl -i "$IDENT" show routes
+	# -p: plain output.  Without it smcroutectl queries the terminal size with
+	# escape sequences, which nftestsuite would pass on to the user's terminal.
+	smcroutectl -p -i "$IDENT" show routes
 	;;
 stop)
 	# smcrouted removes its routes when it exits.  Nothing to stop (e.g. a

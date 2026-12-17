@@ -40,13 +40,35 @@ log = logging.getLogger("nftestsuite")
 device_log = logging.getLogger("nftestsuite.device")
 
 
+# Control characters other than tab and newline: C0, DEL and C1 (e.g. ESC, CR,
+# and the 8-bit CSI 0x9b).  Output from the device (hook commands, netcat,
+# ping, ...) is relayed to the user's terminal, and a terminal acts on control
+# sequences: a query such as "ESC [ 6 n" (cursor position) makes it type its
+# answer ("ESC [ 41;125R") into the shell after nftestsuite exits.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _show_control(match: re.Match[str]) -> str:
+    """Make a control character visible, as cat -v does: ESC is ^[, DEL is ^?"""
+    code = ord(match.group())
+    if code < 0x20:
+        return "^" + chr(code + 0x40)
+    if code == 0x7F:
+        return "^?"
+    return f"\\x{code:02x}"
+
+
+class TerminalSafeFormatter(logging.Formatter):
+    """A formatter whose output cannot control the terminal it is written to."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _CONTROL_RE.sub(_show_control, super().format(record))
+
+
 def setup_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format=LOG_FORMAT,
-        datefmt=LOG_DATEFMT,
-        stream=sys.stderr,
-    )
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(TerminalSafeFormatter(LOG_FORMAT, LOG_DATEFMT))
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=[handler])
     # paramiko is very chatty at DEBUG level
     logging.getLogger("paramiko").setLevel(logging.WARNING)
 
