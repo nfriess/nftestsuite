@@ -22,11 +22,13 @@ HOOK_NAMES = SETUP_HOOKS + CLEANUP_HOOKS
 IFNAME_MAX_LEN = 15  # Linux IFNAMSIZ - 1
 DEFAULT_REMOTE_IFNAME = "eth0"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_KNOWN_KEYS = {"host", "port", "username", "password", "preventCleanup", "netcat", "ping", "probeTimeout",
+_KNOWN_KEYS = {"host", "port", "username", "password", "netcat", "ping", "probeTimeout",
                "networks", "files", "hooks"}
-# Settings of earlier versions that ncat made unnecessary: accepted with a
+# Settings of earlier versions that are no longer read: accepted with a
 # warning, and ignored.
 _RETIRED_KEYS = {
+    "preventCleanup": "it is now the --prevent-cleanup command line option "
+                      "(and --cleanup cleans up after such a run)",
     "netcat6": "ncat handles IPv6 itself, so the 'netcat' command is used for IPv6 too",
     "netcatBroadcast": "ncat allows broadcasts by itself",
 }
@@ -115,7 +117,6 @@ class TestSuiteConfig:
     port: int
     username: str
     password: str | None
-    prevent_cleanup: bool
     netcat: str
     probe_timeout: int
     networks: tuple[Network, ...]
@@ -293,7 +294,6 @@ def load_config(path: Path) -> TestSuiteConfig:
         port=port,
         username=_expect(raw.get("username", "root"), str, "username"),
         password=password,
-        prevent_cleanup=_expect(raw.get("preventCleanup", False), bool, "preventCleanup"),
         netcat=_expect(raw.get("netcat", DEFAULT_NETCAT), str, "netcat"),
         ping=_expect(raw.get("ping", "ping"), str, "ping"),
         probe_timeout=probe_timeout,

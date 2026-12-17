@@ -15,6 +15,9 @@ from .exitcodes import DESCRIPTIONS, SCRIPT_CODES, ExitCode
 from .testgen import REMOTE_TESTCASE_DIR, TESTCASE_LIB_NAME
 
 REMOTE_SCRIPT_PATH = "/tmp/nftestsuite.sh"
+REMOTE_CLEANUP_SCRIPT_PATH = "/tmp/nftestsuite-cleanup.sh"  # --cleanup
+# Shared by the test suite and the cleanup script, so only one of them runs
+# at a time.
 REMOTE_PIDFILE = "/tmp/nftestsuite.pid"
 
 q = shlex.quote
@@ -139,16 +142,28 @@ netns_exists() {
 link_exists() {
 	ip link show "$1" >/dev/null 2>&1
 }
+
+step() {
+	log INFO "==== Step $1: $2 ===="
+}
+
+acquire_pidfile() {
+	if [ -f "$PIDFILE" ]; then
+		_old_pid=$(cat "$PIDFILE" 2>/dev/null)
+		if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+			log ERROR "Another test suite run or cleanup is already in progress (pid $_old_pid)"
+			exit @@ALREADY_RUNNING@@
+		fi
+		log WARNING "Removing stale pid file $PIDFILE"
+	fi
+	echo "$$" >"$PIDFILE"
+}
 """
 
 _WORKFLOW = r"""
 # ---------------------------------------------------------------------------
 # Workflow
 # ---------------------------------------------------------------------------
-
-step() {
-	log INFO "==== Step $1: $2 ===="
-}
 
 run_steps() {
 	STARTED_BEFORE_NETWORK=1
@@ -182,7 +197,8 @@ run_steps() {
 unwind() {
 	trap '' HUP INT TERM PIPE
 	if [ "$PREVENT_CLEANUP" -eq 1 ]; then
-		log WARNING "preventCleanup is set: skipping all cleanup, the device is left in its current state"
+		log WARNING "--prevent-cleanup is set: skipping all cleanup, the device is left in its current state"
+		log WARNING "To clean up later, run nftestsuite --cleanup with the same configuration"
 		return
 	fi
 	if [ "$STARTED_BEFORE_TESTSUITE" -eq 1 ]; then
@@ -218,18 +234,6 @@ on_signal() {
 	record_failure @@INTERRUPTED@@ "Received SIG$1, aborting"
 	unwind
 	finish
-}
-
-acquire_pidfile() {
-	if [ -f "$PIDFILE" ]; then
-		_old_pid=$(cat "$PIDFILE" 2>/dev/null)
-		if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
-			log ERROR "Another test suite run is already in progress (pid $_old_pid)"
-			exit @@ALREADY_RUNNING@@
-		fi
-		log WARNING "Removing stale pid file $PIDFILE"
-	fi
-	echo "$$" >"$PIDFILE"
 }
 
 # ---------------------------------------------------------------------------
@@ -302,7 +306,8 @@ def _network_functions(index: int, net: Network) -> list[str]:
         ("Interface", "link_exists", _peer_tmp_name(index), f"ip link del {_peer_tmp_name(index)}"),
     ):
         msg = (f'{kind} "{name}" needed by {label} already exists on the device; refusing to modify it. '
-               f"If it was left behind by an earlier run (e.g. with preventCleanup), remove it manually: {hint}")
+               f"If it was left behind by an earlier run with --prevent-cleanup, run nftestsuite --cleanup "
+               f"with the same configuration, or remove it manually: {hint}")
         lines += [f"\tif {test} {q(name)}; then", f"\t\tlog ERROR {q(msg)}", "\t\t_conflict=1", "\tfi"]
     lines += ['\treturn "$_conflict"', "}", ""]
 
@@ -517,29 +522,221 @@ def _testsuite_section(stop_on_failure: bool) -> list[str]:
     return _section("Test suite") + section.strip("\n").split("\n")
 
 
-def generate_script(config: TestSuiteConfig, stop_on_failure: bool = False) -> str:
+# ---------------------------------------------------------------------------
+# --cleanup: a script that undoes what a --prevent-cleanup run left behind
+# ---------------------------------------------------------------------------
+
+# Test case work directories: see 'mktemp -d' in testcase-functions.sh.
+TESTCASE_WORKDIR_PREFIX = "/tmp/nftestsuite-tc."
+
+_CLEANUP_LEFTOVERS = r"""
+WORKDIR_PREFIX=@@WORKDIR_PREFIX@@
+
+# kill_testcase_leftovers: kill every process whose command line names a test
+# case work directory (WORKDIR_PREFIX...): listeners and their recorders.
+# Nothing else has such a path in its command line.  (Probes are not matched,
+# but end by themselves within the probe timeout.)
+kill_testcase_leftovers() {
+	_kt_found=0
+	for _kt_dir in /proc/[0-9]*; do
+		_kt_pid=${_kt_dir#/proc/}
+		if [ "$_kt_pid" = "$$" ]; then
+			continue
+		fi
+		_kt_cmd=$(tr '\0' ' ' <"$_kt_dir/cmdline" 2>/dev/null)
+		case "$_kt_cmd" in
+		*"$WORKDIR_PREFIX"*)
+			log INFO "Killing leftover test case process $_kt_pid: $_kt_cmd"
+			kill -KILL "$_kt_pid" 2>/dev/null
+			_kt_found=$((_kt_found + 1))
+			;;
+		esac
+	done
+	if [ "$_kt_found" -eq 0 ]; then
+		log INFO "No test case processes are left running"
+	fi
+}
+
+# remove_testcase_files: remove test case work directories and the files a
+# test suite run removes when it finishes (results file, hook FIFO).  The
+# pid file guarantees that no run is using them.
+remove_testcase_files() {
+	_kt_found=0
+	for _kt_file in "$WORKDIR_PREFIX"* /tmp/nftestsuite.results.* /tmp/nftestsuite-hook.*.fifo; do
+		# An unmatched pattern stays as it is; -e is false for it
+		if [ -e "$_kt_file" ] || [ -L "$_kt_file" ]; then
+			log INFO "Removing leftover $_kt_file"
+			rm -rf "$_kt_file"
+			_kt_found=$((_kt_found + 1))
+		fi
+	done
+	if [ "$_kt_found" -eq 0 ]; then
+		log INFO "No test case files are left over"
+	fi
+}
+
+# remove_leftover_veth <interface> <description> <log level if absent>:
+# delete an interface left behind by a test suite run, but only if it is a
+# veth: the run that created it is gone, so nothing records that it is ours,
+# and a wrong name in the configuration must not take out an interface the
+# device depends on (deleting the device end of a veth removes both ends).
+remove_leftover_veth() {
+	if ! link_exists "$1"; then
+		log "$3" "Interface $1 ($2) is not present"
+		return 0
+	fi
+	# With -d, the line after the link's addresses starts with the link kind
+	if ip -d link show "$1" 2>/dev/null | awk 'NR > 1 && $1 == "veth" { found = 1 } END { exit !found }'; then
+		log INFO "Removing interface $1 ($2)"
+		run ip link del "$1"
+		return
+	fi
+	log ERROR "Interface $1 ($2) exists but is not a veth, so it was not created by nftestsuite: refusing to delete it. Check the networks in the configuration; if it really is left over, remove it by hand: ip link del $1"
+	return 1
+}
+"""
+
+_CLEANUP_WORKFLOW = r"""
+# ---------------------------------------------------------------------------
+# Workflow
+# ---------------------------------------------------------------------------
+
+# The same cleanup as the end of a test suite run (steps 6 to 9), but for
+# everything: the run that set it up is gone, so every step runs, and each
+# removes only what is there.
+cleanup_steps() {
+	step 1/5 "Test case leftovers"
+	kill_testcase_leftovers
+	remove_testcase_files
+
+	step 2/5 "afterTestSuite hooks"
+	hooks_afterTestSuite || record_failure @@AFTER_TEST_SUITE@@ "afterTestSuite hooks failed"
+
+	step 3/5 "cleanupFirewall hooks"
+	hooks_cleanupFirewall || record_failure @@CLEANUP_FIREWALL@@ "cleanupFirewall hooks failed"
+
+	step 4/5 "Network namespace cleanup"
+	cleanup_leftover_networks || record_failure @@NETWORK_CLEANUP@@ "Network namespace cleanup failed"
+
+	step 5/5 "afterNetworkCleanup hooks"
+	hooks_afterNetworkCleanup || record_failure @@AFTER_NETWORK_CLEANUP@@ "afterNetworkCleanup hooks failed"
+}
+
+finish() {
+	rm -f "$PIDFILE" "$HOOK_FIFO"
+	if [ "$RC" -eq 0 ]; then
+		log INFO "Cleanup completed successfully"
+	else
+		log ERROR "Cleanup failed with exit code $RC: $(describe_rc "$RC")"
+	fi
+	exit "$RC"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+acquire_pidfile
+# Stopping half way would only leave more to clean up, so signals are
+# ignored, as during the cleanup at the end of a test suite run.
+trap '' HUP INT TERM PIPE
+
+log INFO "Starting cleanup on $(uname -n) (pid $$): removing what a test suite run with --prevent-cleanup left behind"
+cleanup_steps
+finish
+"""
+
+
+def _cleanup_network_functions(index: int, net: Network) -> list[str]:
+    ns, lif, tmp = q(net.name), q(net.local_ifname), q(_peer_tmp_name(index))
+    label = f'network "{net.name}"'
+    return [
+        f"cleanup_leftover_network_{index}() {{",
+        f"\tlog INFO {q(f'Cleaning up {label}')}",
+        "\t_net_failed=0",
+        # The device end first: that removes its peer too, wherever it is.
+        f"\tremove_leftover_veth {lif} {q(f'the device end of {label}')} INFO || _net_failed=1",
+        # Only there if a setup stopped before moving it into the namespace
+        f"\tremove_leftover_veth {tmp} {q(f'the temporary name of the namespace end of {label}')} DEBUG || _net_failed=1",
+        f"\tif netns_exists {ns}; then",
+        f"\t\tlog INFO {q(f'Removing network namespace {net.name}')}",
+        f"\t\trun ip netns del {ns} || _net_failed=1",
+        "\telse",
+        f"\t\tlog INFO {q(f'Network namespace {net.name} is not present')}",
+        "\tfi",
+        '\treturn "$_net_failed"',
+        "}",
+        "",
+    ]
+
+
+def _cleanup_network_section(networks: tuple[Network, ...]) -> list[str]:
+    lines = _section("Network namespaces")
+    for i, net in enumerate(networks):
+        lines += _cleanup_network_functions(i, net)
+    lines += [
+        "cleanup_leftover_networks() {",
+        "\tif ! command -v ip >/dev/null 2>&1; then",
+        "\t\tlog ERROR \"The 'ip' command was not found\"",
+        "\t\treturn 1",
+        "\tfi",
+        f"\tlog INFO {q(f'Cleaning up {len(networks)} network(s)')}",
+        "\t_nets_failed=0",
+    ]
+    lines += [f"\tcleanup_leftover_network_{i} || _nets_failed=1" for i in reversed(range(len(networks)))]
+    lines += ['\treturn "$_nets_failed"', "}"]
+    return lines
+
+
+def _replacements(config: TestSuiteConfig, prevent_cleanup: bool) -> dict[str, str]:
     codes = {code.name: str(int(code)) for code in ExitCode}
-    replacements = {
+    return {
         "GENERATED": datetime.datetime.now().isoformat(timespec="seconds"),
         "CONFIG": str(config.path),
         "EXIT_CODE_DOC": "\n".join(f"#   {int(c):3d}  {DESCRIPTIONS[c]}" for c in SCRIPT_CODES),
         "DESCRIBE_RC": "\n".join(f"\t{int(c)}) echo {q(DESCRIPTIONS[c])} ;;" for c in SCRIPT_CODES),
         "PIDFILE": q(REMOTE_PIDFILE),
-        "PREVENT_CLEANUP": "1" if config.prevent_cleanup else "0",
+        "PREVENT_CLEANUP": "1" if prevent_cleanup else "0",
+        "WORKDIR_PREFIX": q(TESTCASE_WORKDIR_PREFIX),
         **codes,
     }
 
-    def fill(template: str) -> str:
-        for key, value in replacements.items():
-            template = template.replace(f"@@{key}@@", value)
-        return template
 
-    lines = [fill(_PRELUDE).rstrip("\n")]
+def _fill(template: str, replacements: dict[str, str]) -> str:
+    for key, value in replacements.items():
+        template = template.replace(f"@@{key}@@", value)
+    return template
+
+
+def generate_script(config: TestSuiteConfig, stop_on_failure: bool = False, prevent_cleanup: bool = False) -> str:
+    """The test suite script: set up, run the test cases, clean up."""
+    replacements = _replacements(config, prevent_cleanup)
+    lines = [_fill(_PRELUDE, replacements).rstrip("\n")]
     lines += _section("Hooks")
     for name in HOOK_NAMES:
         lines += _hook_function(name, config.hooks[name])
     lines += _network_section(config.networks)
     lines += _testsuite_section(stop_on_failure)
-    script = "\n".join(lines) + "\n" + fill(_WORKFLOW)
+    script = "\n".join(lines) + "\n" + _fill(_WORKFLOW, replacements)
+    assert "@@" not in script, "unreplaced placeholder in script template"
+    return script
+
+
+def generate_cleanup_script(config: TestSuiteConfig) -> str:
+    """The --cleanup script: remove what a --prevent-cleanup run left behind.
+
+    It cannot know what that run created, so it assumes the same
+    configuration and removes whatever of it is there, running the cleanup
+    hooks as the end of a test suite run would.
+    """
+    replacements = _replacements(config, prevent_cleanup=False)
+    lines = [_fill(_PRELUDE, replacements).rstrip("\n")]
+    lines += _section("Leftovers of test cases")
+    lines += _fill(_CLEANUP_LEFTOVERS, replacements).strip("\n").split("\n")
+    lines += _section("Hooks")
+    for name in CLEANUP_HOOKS:
+        lines += _hook_function(name, config.hooks[name])
+    lines += _cleanup_network_section(config.networks)
+    script = "\n".join(lines) + "\n" + _fill(_CLEANUP_WORKFLOW, replacements)
     assert "@@" not in script, "unreplaced placeholder in script template"
     return script

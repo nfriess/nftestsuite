@@ -2,16 +2,34 @@
 
 set -e
 
-iptables -F INPUT
-iptables -F OUTPUT
-iptables -F FORWARD
+# Start from a clean slate.  A packet must be accepted by every netfilter
+# table it passes through, so rules left by OpenWRT's own firewall (fw4) or
+# an earlier firewall (e.g. shorewall) would override the rules below.
+#
+# fw4 keeps all of its rules in the nftables table "inet fw4".  Stopping its
+# service deletes that table and keeps procd from reloading it; the table is
+# deleted directly as well in case fw4 was loaded without the service.  fw4
+# stays stopped until "/etc/init.d/firewall start" or the next boot.
+if [ -x /etc/init.d/firewall ]; then
+	/etc/init.d/firewall stop || true
+fi
+if nft list table inet fw4 >/dev/null 2>&1; then
+	nft delete table inet fw4
+fi
+
+# Every iptables table: all rules and all user-defined chains
+for table in filter nat mangle raw; do
+	iptables -t "$table" -F 2>/dev/null || true
+	iptables -t "$table" -X 2>/dev/null || true
+done
+for table in filter mangle raw; do
+	ip6tables -t "$table" -F 2>/dev/null || true
+	ip6tables -t "$table" -X 2>/dev/null || true
+done
 
 iptables -P INPUT DROP
 iptables -P OUTPUT ACCEPT
 iptables -P FORWARD DROP
-
-iptables -t nat -F PREROUTING
-iptables -t nat -F POSTROUTING
 
 iptables -t nat -P PREROUTING ACCEPT
 iptables -t nat -P POSTROUTING ACCEPT
@@ -41,10 +59,6 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
 
 # IPv6 (ip6tables).  No NAT: lan's addresses (fd00:10:1::/64) reach wan
 # unchanged.  The same policies and allowed services as for IPv4 above.
-ip6tables -F INPUT
-ip6tables -F OUTPUT
-ip6tables -F FORWARD
-
 ip6tables -P INPUT DROP
 ip6tables -P OUTPUT ACCEPT
 ip6tables -P FORWARD DROP

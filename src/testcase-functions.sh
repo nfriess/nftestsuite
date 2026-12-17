@@ -1082,6 +1082,7 @@ testcase_start() {
 
 	check_ncat
 
+	# nftestsuite --cleanup finds leftovers by this prefix (TESTCASE_WORKDIR_PREFIX in scriptgen.py)
 	WORKDIR=$(mktemp -d /tmp/nftestsuite-tc.XXXXXX) || abort_testcase "could not create a temporary directory"
 
 	log INFO "Starting test case: $LISTENER_COUNT listener(s), $PROBE_COUNT probe(s)"

@@ -34,7 +34,7 @@ class ExitCode(IntEnum):
 DESCRIPTIONS = {
     ExitCode.SUCCESS: "success",
     ExitCode.INTERNAL_ERROR: "internal error",
-    ExitCode.ALREADY_RUNNING: "another test suite run is already in progress on the device",
+    ExitCode.ALREADY_RUNNING: "another test suite run or cleanup is already in progress on the device",
     ExitCode.BEFORE_NETWORK_SETUP: "beforeNetworkSetup hook failed",
     ExitCode.NETWORK_SETUP: "network namespace setup failed",
     ExitCode.NETWORK_CONFLICT: "a network namespace or interface name is already in use on the device",

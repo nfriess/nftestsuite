@@ -12,8 +12,14 @@ from typing import TextIO
 
 from .config import ConfigError, TestSuiteConfig, load_config, load_testcases
 from .exitcodes import ExitCode, describe
-from .remote import Device, RemoteError
-from .scriptgen import REMOTE_PIDFILE, REMOTE_SCRIPT_PATH, generate_script
+from .remote import CLEANUP_RUN, TESTSUITE_RUN, Device, RemoteError, RemoteRun
+from .scriptgen import (
+    REMOTE_CLEANUP_SCRIPT_PATH,
+    REMOTE_PIDFILE,
+    REMOTE_SCRIPT_PATH,
+    generate_cleanup_script,
+    generate_script,
+)
 from .testgen import (
     REMOTE_TESTCASE_DIR,
     TESTCASE_LIB_NAME,
@@ -27,6 +33,8 @@ LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 
 # Matches a line logged by the generated script: [timestamp] [ LEVEL ] message
 _DEVICE_LOG_RE = re.compile(r"^\[[^\]]*\] \[ ([A-Z]+) \] (.*)$")
+
+CLEANUP_SCRIPT_NAME = "cleanup.sh"  # --cleanup: written next to --output
 
 log = logging.getLogger("nftestsuite")
 device_log = logging.getLogger("nftestsuite.device")
@@ -52,13 +60,28 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("-o", "--output", type=Path, default=Path("build/testsuite.sh"),
                         help="where to write the generated script locally (default: %(default)s); "
                              "the device output is saved alongside it with a .log suffix, and the test case "
-                             "scripts in a 'testcases' directory next to it")
+                             "scripts in a 'testcases' directory next to it (with --cleanup, the cleanup "
+                             f"script is written next to it as {CLEANUP_SCRIPT_NAME})")
     parser.add_argument("-x", "--stop-on-failure", action="store_true",
                         help="stop at the first failed test (probe) instead of running every test case")
+    parser.add_argument("--prevent-cleanup", action="store_true",
+                        help="skip all cleanup at the end of the run and leave the device as it is, for "
+                             "inspection; clean up later with --cleanup")
+    parser.add_argument("--cleanup", action="store_true",
+                        help="run no tests: only clean up what a run with --prevent-cleanup left behind "
+                             "(use the same configuration)")
     parser.add_argument("-n", "--dry-run", action="store_true",
                         help="only generate the script, do not connect to the device")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable debug logging")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.cleanup:
+        if args.prevent_cleanup:
+            parser.error("--cleanup and --prevent-cleanup cannot be used together")
+        if args.stop_on_failure:
+            parser.error("-x/--stop-on-failure cannot be used with --cleanup, which runs no tests")
+        if args.testcases is not None:
+            parser.error("-t/--testcases cannot be used with --cleanup, which runs no tests")
+    return args
 
 
 def relay_device_line(line: str, raw_log: TextIO) -> None:
@@ -75,8 +98,19 @@ def relay_device_line(line: str, raw_log: TextIO) -> None:
 
 
 def run_on_device(
-    config: TestSuiteConfig, script: str, testcase_lib: str, testcase_scripts: dict[str, str], log_path: Path
+    config: TestSuiteConfig,
+    script: str,
+    script_path: str,
+    run: RemoteRun,
+    log_path: Path,
+    testcase_lib: str | None = None,
+    testcase_scripts: dict[str, str] | None = None,
 ) -> int:
+    """Upload the files and a script, run it detached and follow its output.
+
+    Test cases are uploaded only for a test suite run (testcase_scripts given);
+    the configured files are always uploaded, as hooks may need them.
+    """
     try:
         device = Device(config.host, config.port, config.username, config.password)
         device.connect()
@@ -85,8 +119,8 @@ def run_on_device(
         return ExitCode.CONNECTION_ERROR
 
     with device:
-        # Refuse before touching the device if a run is already in progress
-        # (wiping its test case directory would break it).
+        # Refuse before touching the device if a run (or cleanup) is already
+        # in progress: wiping its test case directory would break it.
         pidfile = shlex.quote(REMOTE_PIDFILE)
         try:
             status, _ = device.run(f'[ -f {pidfile} ] && kill -0 "$(cat {pidfile})" 2>/dev/null')
@@ -94,45 +128,67 @@ def run_on_device(
             log.error("%s", e)
             return ExitCode.CONNECTION_ERROR
         if status == 0:
-            log.error("Another test suite run is already in progress on %s", config.host)
+            log.error("Another test suite run or cleanup is already in progress on %s", config.host)
             return ExitCode.ALREADY_RUNNING
 
         try:
             for f in config.files:
                 log.info("Copying %s to %s:%s", f.source, config.host, f.destination)
                 device.upload_file(f.source, f.destination)
-            tcdir = shlex.quote(REMOTE_TESTCASE_DIR)
-            log.info("Recreating %s:%s", config.host, REMOTE_TESTCASE_DIR)
-            status, output = device.run(f"rm -rf {tcdir} && mkdir -p {tcdir}")
-            if status != 0:
-                raise RemoteError(f"failed to recreate {REMOTE_TESTCASE_DIR} (exit status {status}): {output.strip()}")
-            dest = f"{REMOTE_TESTCASE_DIR}/{TESTCASE_LIB_NAME}"
-            log.info("Copying test case functions to %s:%s", config.host, dest)
-            device.upload(testcase_lib.encode(), dest, 0o644)
-            for filename, content in testcase_scripts.items():
-                dest = f"{REMOTE_TESTCASE_DIR}/{filename}"
-                log.info("Copying test case %s to %s:%s", filename, config.host, dest)
-                device.upload(content.encode(), dest, 0o755)
-            log.info("Copying generated script to %s:%s", config.host, REMOTE_SCRIPT_PATH)
-            device.upload(script.encode(), REMOTE_SCRIPT_PATH, 0o755)
+            if testcase_scripts is not None:
+                tcdir = shlex.quote(REMOTE_TESTCASE_DIR)
+                log.info("Recreating %s:%s", config.host, REMOTE_TESTCASE_DIR)
+                status, output = device.run(f"rm -rf {tcdir} && mkdir -p {tcdir}")
+                if status != 0:
+                    raise RemoteError(f"failed to recreate {REMOTE_TESTCASE_DIR} (exit status {status}): {output.strip()}")
+                dest = f"{REMOTE_TESTCASE_DIR}/{TESTCASE_LIB_NAME}"
+                log.info("Copying test case functions to %s:%s", config.host, dest)
+                device.upload((testcase_lib or "").encode(), dest, 0o644)
+                for filename, content in testcase_scripts.items():
+                    dest = f"{REMOTE_TESTCASE_DIR}/{filename}"
+                    log.info("Copying test case %s to %s:%s", filename, config.host, dest)
+                    device.upload(content.encode(), dest, 0o755)
+            log.info("Copying generated script to %s:%s", config.host, script_path)
+            device.upload(script.encode(), script_path, 0o755)
         except RemoteError as e:
             log.error("%s", e)
             return ExitCode.UPLOAD_ERROR
 
-        log.info("Starting %s on %s (device output saved to %s)", REMOTE_SCRIPT_PATH, config.host, log_path)
+        log.info("Starting %s on %s (device output saved to %s)", script_path, config.host, log_path)
         try:
-            device.start_script(REMOTE_SCRIPT_PATH)
+            device.start_script(script_path, run)
             with log_path.open("w") as raw_log:
                 status = device.follow_script(lambda line: relay_device_line(line, raw_log))
         except RemoteError as e:
             log.error("%s", e)
             return ExitCode.CONNECTION_ERROR
 
+    what = "Test suite run" if run is TESTSUITE_RUN else "Cleanup"
     if status == ExitCode.SUCCESS:
-        log.info("Test suite run succeeded")
+        log.info("%s succeeded", what)
     else:
-        log.error("Test suite run failed with exit code %d: %s", status, describe(status))
+        log.error("%s failed with exit code %d: %s", what, status, describe(status))
     return status
+
+
+def cleanup(args: argparse.Namespace, config: TestSuiteConfig) -> int:
+    """--cleanup: generate the cleanup script and run it on the device."""
+    script = generate_cleanup_script(config)
+    path = args.output.parent / CLEANUP_SCRIPT_NAME
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(script)
+        path.chmod(0o755)
+    except OSError as e:
+        log.error("Cannot write the generated cleanup script: %s", e)
+        return ExitCode.INTERNAL_ERROR
+    log.info("Generated cleanup script %s", path)
+
+    if args.dry_run:
+        log.info("Dry run: not connecting to the device")
+        return ExitCode.SUCCESS
+
+    return run_on_device(config, script, REMOTE_CLEANUP_SCRIPT_PATH, CLEANUP_RUN, path.with_suffix(".log"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,12 +197,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = load_config(args.config)
+        if args.cleanup:
+            # The test cases play no part in the cleanup
+            return cleanup(args, config)
         testcases = load_testcases(args.testcases or config.path.parent / "testcases", config)
     except ConfigError as e:
         log.error("Configuration error: %s", e)
         return ExitCode.CONFIG_ERROR
 
-    script = generate_script(config, stop_on_failure=args.stop_on_failure)
+    script = generate_script(config, stop_on_failure=args.stop_on_failure, prevent_cleanup=args.prevent_cleanup)
     try:
         testcase_lib = TESTCASE_LIB_PATH.read_text()
     except OSError as e:
@@ -175,7 +234,11 @@ def main(argv: list[str] | None = None) -> int:
         log.info("Dry run: not connecting to the device")
         return ExitCode.SUCCESS
 
-    return run_on_device(config, script, testcase_lib, testcase_scripts, args.output.with_suffix(".log"))
+    if args.prevent_cleanup:
+        log.warning("--prevent-cleanup: the device will be left as the run leaves it; "
+                    "clean up afterwards with --cleanup and the same configuration")
+    return run_on_device(config, script, REMOTE_SCRIPT_PATH, TESTSUITE_RUN, args.output.with_suffix(".log"),
+                         testcase_lib, testcase_scripts)
 
 
 if __name__ == "__main__":

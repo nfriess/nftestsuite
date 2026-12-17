@@ -6,11 +6,6 @@ testsuite:
   # Optional password.  If not set, then it is assumed that an SSH key is configured for passwordless login.
   password: secret
 
-  # A flag that can be set for debugging, that stops all cleanup after the testsuite has finished,
-  # but before afterTestSuite hooks are called or any cleanup is performed.
-  # This is useful for debugging, as it allows you to inspect the state of the device after the testsuite has finished.
-  preventCleanup: false
-
   # The ncat command used by test cases for listeners and probes, IPv4 and IPv6 (default: ncat).
   # It must be ncat, from Nmap (the "ncat" package, installed by a beforeNetworkSetup hook below);
   # other netcats lack the options the listeners rely on.

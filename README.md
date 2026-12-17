@@ -69,8 +69,9 @@ failed), in reverse order. For example, if a `setupFirewall` hook fails,
 - Setup hooks (steps 1, 3 and 4) stop at the first failing command.
 - Cleanup hooks (steps 6, 7 and 9) run every command, even if one fails, and
   report failure afterwards.
-- If `preventCleanup: true` is set, **all** cleanup is skipped, whether the
-  run succeeded or failed. The device is left as it was for inspection.
+- With `--prevent-cleanup`, **all** cleanup is skipped, whether the run
+  succeeded or failed. The device is left as it was for inspection; see
+  [Keeping the device's state](#keeping-the-devices-state-for-debugging).
 
 ### Safety: existing namespaces and interfaces
 
@@ -81,9 +82,45 @@ the device depends on, such as its management interface, from a typo in the
 configuration. Cleanup only ever removes namespaces and interfaces created by
 the current run.
 
-This also means leftovers from a run with `preventCleanup: true` must be
-removed by hand before the next run. The error message tells you the command
-to use, e.g. `ip netns del lan` or `ip link del testlan`.
+This also means leftovers from a run with `--prevent-cleanup` must be
+removed before the next run: run `nftestsuite --cleanup` (see below), or
+remove them by hand with the command the error message gives, e.g.
+`ip netns del lan` or `ip link del testlan`.
+
+### Keeping the device's state for debugging
+
+`--prevent-cleanup` skips the whole cleanup at the end of a run (steps 6 to
+9): the `afterTestSuite` and `cleanupFirewall` hooks don't run, and the
+network namespaces and veths stay, so you can log in to the device and look
+around, e.g. `ip netns exec lan ping 1.2.3.5`. Each test case still stops
+its own listeners when it ends.
+
+`nftestsuite --cleanup`, with the same configuration, then does that cleanup.
+It runs no tests and uploads no test cases (the `files:` are uploaded again,
+in case the hooks need them and the device was rebooted). Its script,
+`/tmp/nftestsuite-cleanup.sh` on the device, has no record of what the earlier
+run created, so it removes whatever of the configuration is there:
+
+1. Test case leftovers: processes whose command line names a test case work
+   directory (`/tmp/nftestsuite-tc.*`), such as listeners of a test case that
+   was killed, and those work directories, results files and hook FIFOs.
+2. The `afterTestSuite` hooks.
+3. The `cleanupFirewall` hooks.
+4. For each network, its device-side veth (which removes the namespace end
+   too) and its namespace, if present. A configured interface that exists but
+   is **not a veth** is left alone and reported as an error (exit code 80):
+   nftestsuite only ever creates veths, so it is not one of its own, and a
+   wrong name in the configuration must not take out an interface the device
+   needs.
+5. The `afterNetworkCleanup` hooks.
+
+Every step runs, whether or not the earlier run got that far, so cleanup
+hooks should cope with having nothing to clean up (e.g. a daemon that is not
+running). Running `--cleanup` when nothing is left over is harmless. It
+exits with the same codes as the cleanup steps of a test suite run (60, 70,
+80, 90), or 0. It cannot be interrupted half way; Ctrl-C only stops the
+runner from waiting for it. Its output is saved to `build/cleanup.log`, and
+on the device it is in `/tmp/nftestsuite-cleanup.log`.
 
 ## Test cases
 
@@ -533,7 +570,8 @@ whose key has *changed* is refused.
 ## Usage
 
 ```sh
-nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-x] [-n] [-v]
+nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-x] [--prevent-cleanup] [-n] [-v]
+nftestsuite --cleanup [-c CONFIG] [-o OUTPUT] [-n] [-v]
 ```
 
 | Option              | Description                                                                 |
@@ -542,6 +580,8 @@ nftestsuite [-c CONFIG] [-t TESTCASES] [-o OUTPUT] [-x] [-n] [-v]
 | `-t`, `--testcases` | Test case directory (default: `testcases/` next to the config file)         |
 | `-o`, `--output`    | Where to write the generated script (default `build/testsuite.sh`). The test case scripts go in `testcases/` next to it, and the device output is saved next to it with a `.log` suffix. |
 | `-x`, `--stop-on-failure` | Stop at the first failed test (probe) instead of running all the tests |
+| `--prevent-cleanup` | Skip all cleanup at the end of the run and leave the device as it is, for debugging |
+| `--cleanup`         | Run no tests: only clean up what a `--prevent-cleanup` run left behind, using the same configuration. The cleanup script is written next to `--output` as `cleanup.sh`. Cannot be combined with `-x`, `-t` or `--prevent-cleanup`. |
 | `-n`, `--dry-run`   | Only generate the script; do not connect to the device                      |
 | `-v`, `--verbose`   | Show debug messages, including every command the script runs                |
 
@@ -557,6 +597,10 @@ less build/testsuite.sh build/testcases/*.sh
 
 # Run the test suite with full detail
 nftestsuite -v
+
+# Keep the networks and firewall after the run to look around, then clean up
+nftestsuite --prevent-cleanup
+nftestsuite --cleanup
 ```
 
 ### Output
@@ -586,8 +630,8 @@ it is currently running has finished. Pressing Ctrl-C a second time stops the
 runner from waiting; the script itself carries on (and cleans up) on the
 device, with its output in `/tmp/nftestsuite.log`.
 
-Only one test suite can run on a device at a time. This is enforced with the
-lock file `/tmp/nftestsuite.pid` on the device.
+Only one test suite run or cleanup can run on a device at a time. This is
+enforced with the lock file `/tmp/nftestsuite.pid` on the device.
 
 ## Exit codes
 
@@ -599,7 +643,7 @@ failure determines the code.
 |------|-------------------------------------------------------------------|
 | 0    | Success                                                           |
 | 1    | Internal error                                                    |
-| 9    | Another test suite run is already in progress on the device       |
+| 9    | Another test suite run or cleanup is already in progress on the device |
 | 10   | `beforeNetworkSetup` hook failed                                  |
 | 20   | Network namespace setup failed                                    |
 | 21   | A namespace or interface name is already in use on the device     |

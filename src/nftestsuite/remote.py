@@ -19,6 +19,7 @@ import shlex
 import socket
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import paramiko
@@ -28,10 +29,26 @@ from .scriptgen import REMOTE_PIDFILE
 
 log = logging.getLogger(__name__)
 
-# Files on the device for a detached run
-REMOTE_LOG = "/tmp/nftestsuite.log"          # the script's output
-REMOTE_STATUS = "/tmp/nftestsuite.status"    # its exit status, written when it ends
-REMOTE_RUNNER_PID = "/tmp/nftestsuite.runner.pid"
+
+
+@dataclass(frozen=True)
+class RemoteRun:
+    """The files on the device for one kind of detached run."""
+
+    what: str          # for messages, e.g. "the test suite"
+    log: str           # the script's output
+    status: str        # its exit status, written when it ends
+    runner_pid: str    # the wrapper's PID, to tell whether it is still running
+    stoppable: bool    # does SIGTERM make the script stop (and clean up)?
+
+
+TESTSUITE_RUN = RemoteRun("the test suite", "/tmp/nftestsuite.log", "/tmp/nftestsuite.status",
+                          "/tmp/nftestsuite.runner.pid", stoppable=True)
+# --cleanup: its own files, so the log of the --prevent-cleanup run it cleans
+# up after is kept.  The cleanup script ignores SIGTERM: stopping half way
+# would only leave more to clean up.
+CLEANUP_RUN = RemoteRun("the cleanup", "/tmp/nftestsuite-cleanup.log", "/tmp/nftestsuite-cleanup.status",
+                        "/tmp/nftestsuite-cleanup.runner.pid", stoppable=False)
 
 COMMAND_TIMEOUT = 15      # seconds before a remote command counts as a lost connection
 POLL_INTERVAL = 0.5       # seconds between log polls
@@ -54,6 +71,7 @@ class Device:
         self.username = username
         self.password = password
         self._client: paramiko.SSHClient | None = None
+        self._run = TESTSUITE_RUN
 
     def __enter__(self) -> Device:
         self.connect()
@@ -185,30 +203,31 @@ class Device:
         if status != 0:
             log.error("Could not signal the remote script (exit status %d): %s", status, output.strip())
 
-    def start_script(self, path: str) -> None:
+    def start_script(self, path: str, run: RemoteRun = TESTSUITE_RUN) -> None:
         """Start a script detached from the SSH session.
 
-        Its output goes to REMOTE_LOG and, once it has exited for whatever
-        reason, a wrapper writes its exit status to REMOTE_STATUS.  setsid
+        Its output goes to run.log and, once it has exited for whatever
+        reason, a wrapper writes its exit status to run.status.  setsid
         (when available) puts it in its own session, and HUP is ignored, so
-        a dropped SSH connection cannot stop it.
+        a dropped SSH connection cannot stop it.  follow_script follows it.
         """
+        self._run = run
         wrapper = (
             "trap '' HUP; "
-            f"echo $$ > {shlex.quote(REMOTE_RUNNER_PID)}; "
+            f"echo $$ > {shlex.quote(run.runner_pid)}; "
             f"sh {shlex.quote(path)}; "
-            f"echo $? > {shlex.quote(REMOTE_STATUS)}"
+            f"echo $? > {shlex.quote(run.status)}"
         )
-        files = " ".join(shlex.quote(f) for f in (REMOTE_LOG, REMOTE_STATUS, REMOTE_RUNNER_PID))
+        files = " ".join(shlex.quote(f) for f in (run.log, run.status, run.runner_pid))
         command = (
             f"rm -f {files}; "
             "if command -v setsid >/dev/null 2>&1; then SETSID=setsid; else SETSID=; fi; "
-            f"cd / && $SETSID sh -c {shlex.quote(wrapper)} </dev/null >{shlex.quote(REMOTE_LOG)} 2>&1 &"
+            f"cd / && $SETSID sh -c {shlex.quote(wrapper)} </dev/null >{shlex.quote(run.log)} 2>&1 &"
         )
         status, output = self.run(command)
         if status != 0:
             raise RemoteError(f"failed to start {path} (exit status {status}): {output.strip()}")
-        log.debug("Started %s detached; output in %s", path, REMOTE_LOG)
+        log.debug("Started %s detached; output in %s", path, run.log)
 
     def _poll(self, offset: int) -> tuple[str, bool, bytes]:
         """Return (exit status or '', runner alive?, log bytes after offset).
@@ -216,12 +235,13 @@ class Device:
         The status and liveness are checked before the log is read, so when
         a status is returned the log data includes all of the output.
         """
+        run = self._run
         command = (
-            f"s=$(cat {shlex.quote(REMOTE_STATUS)} 2>/dev/null); "
-            f"p=$(cat {shlex.quote(REMOTE_RUNNER_PID)} 2>/dev/null); "
+            f"s=$(cat {shlex.quote(run.status)} 2>/dev/null); "
+            f"p=$(cat {shlex.quote(run.runner_pid)} 2>/dev/null); "
             'a=0; if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then a=1; fi; '
             'echo "$s $a"; '
-            f"tail -c +{offset + 1} {shlex.quote(REMOTE_LOG)} 2>/dev/null"
+            f"tail -c +{offset + 1} {shlex.quote(run.log)} 2>/dev/null"
         )
         _, output = self.run_bytes(command)
         header, _, data = output.partition(b"\n")
@@ -244,8 +264,8 @@ class Device:
                 if time.monotonic() >= deadline:
                     raise ConnectionLost(
                         f"could not reconnect to {self.host} within {RECONNECT_WINDOW} seconds: {e}. "
-                        f"The test suite may still be running on the device; its output is in {REMOTE_LOG} "
-                        f"and its exit status will be in {REMOTE_STATUS}"
+                        f"{self._run.what.capitalize()} may still be running on the device; its output is in "
+                        f"{self._run.log} and its exit status will be in {self._run.status}"
                     ) from e
                 log.debug("Reconnect failed: %s", e)
 
@@ -254,9 +274,11 @@ class Device:
 
         Passes each line of its output to on_line and returns its exit
         status.  Reconnects if the SSH connection is lost.  The first Ctrl-C
-        asks the script to stop and clean up (its output keeps coming); a
-        second Ctrl-C stops following it.
+        asks the script to stop and clean up (its output keeps coming), unless
+        the script cannot be stopped (the cleanup); a second Ctrl-C stops
+        following it.
         """
+        run = self._run
         offset = 0
         buffer = b""
         interrupted = False
@@ -280,28 +302,31 @@ class Device:
                     try:
                         return int(status)
                     except ValueError:
-                        raise RemoteError(f"unexpected exit status {status!r} in {REMOTE_STATUS}") from None
+                        raise RemoteError(f"unexpected exit status {status!r} in {run.status}") from None
                 if not alive:
                     # The status may be written just after the liveness check;
                     # only give up if it is still missing on the next poll.
                     gone_without_status += 1
                     if gone_without_status > 2:
-                        raise RemoteError(f"the test suite script stopped without recording an exit status (see {REMOTE_LOG})")
+                        raise RemoteError(f"the script for {run.what} stopped without recording an exit status (see {run.log})")
                 time.sleep(POLL_INTERVAL)
             except KeyboardInterrupt:
                 if interrupted:
                     return self._abandon()
                 interrupted = True
+                if not run.stoppable:
+                    log.warning("Interrupted: %s is not stopped half way, it carries on on the device "
+                                "(Ctrl-C again to stop waiting for it)", run.what)
+                    continue
                 try:
                     log.warning("Interrupted: asking the remote script to stop and clean up (Ctrl-C again to stop waiting)")
                     self.stop_script()
                 except KeyboardInterrupt:
                     return self._abandon()
 
-    @staticmethod
-    def _abandon() -> int:
+    def _abandon(self) -> int:
         log.error(
             "Interrupted again: no longer following the remote script. It may still be running; "
-            "its output is in %s on the device", REMOTE_LOG,
+            "its output is in %s on the device", self._run.log,
         )
         return ExitCode.INTERRUPTED
