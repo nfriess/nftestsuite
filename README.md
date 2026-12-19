@@ -13,7 +13,8 @@ No real cabling or extra machines are needed.
 
 The program runs on your workstation and does the following:
 
-1. Reads `conf/testsuite.yaml` and the test case files in `conf/testcases/`.
+1. Reads `conf/testsuite.yaml` and the test case files in its test case
+   directory (`conf/testcases/`, see [Test cases](#test-cases)).
 2. Generates a shell script (`build/testsuite.sh`) that runs the whole test
    suite on the device, plus one script per test case (`build/testcases/`).
    A test case script only lists its listeners and probes as calls to the
@@ -124,8 +125,22 @@ on the device it is in `/tmp/nftestsuite-cleanup.log`.
 
 ## Test cases
 
-Each file in `conf/testcases/` (`*.yaml` or `*.yml`) is one test case. The
-example configuration has four, all commented:
+Each file in the test case directory (`*.yaml` or `*.yml`) is one test case.
+The directory is set by `testcases:` in `testsuite.yaml`:
+
+```yaml
+testsuite:
+  testcases: testcases        # the default: conf/testcases, next to testsuite.yaml
+```
+
+A relative path (`testcases`, `./foo`, `../../foo`) is relative to the
+directory of `testsuite.yaml`, not to the current directory, so the same
+configuration works wherever you run `nftestsuite` from. An absolute path (or
+`~/...`) is used as it is. A test case directory that does not exist is an
+error. To run only some test cases, or test case files from elsewhere, use
+[`--tests`](#running-only-some-test-cases).
+
+The example configuration has four test cases, all commented:
 
 - `10-basicwan.yaml`: TCP from `lan` to `wan`, accepted (with masquerading
   checked by `expectSource`), rejected and dropped, over IPv4 and IPv6;
@@ -614,19 +629,18 @@ whose key has *changed* is refused.
 ## Usage
 
 ```sh
-nftestsuite [-c CONFIG] [-t TESTCASES] [--tests LIST] [-o OUTPUT] [-x] [--prevent-cleanup] [-n] [-v]
+nftestsuite [-c CONFIG] [-t LIST] [-o OUTPUT] [-x] [--prevent-cleanup] [-n] [-v]
 nftestsuite --cleanup [-c CONFIG] [-o OUTPUT] [-n] [-v]
 ```
 
 | Option              | Description                                                                 |
 |---------------------|-----------------------------------------------------------------------------|
 | `-c`, `--config`    | Test suite configuration (default `conf/testsuite.yaml`)                    |
-| `-t`, `--testcases` | Test case directory (default: `testcases/` next to the config file)         |
-| `--tests LIST`      | Run only these test cases: a comma-separated list of names and/or file paths (see [Running only some test cases](#running-only-some-test-cases)). May be given more than once. |
+| `-t`, `--tests LIST` | Run only these test cases: a comma-separated list of names and/or file paths (see [Running only some test cases](#running-only-some-test-cases)). May be given more than once. |
 | `-o`, `--output`    | Where to write the generated script (default `build/testsuite.sh`). The test case scripts go in `testcases/` next to it, and the device output is saved next to it with a `.log` suffix. |
 | `-x`, `--stop-on-failure` | Stop at the first failed test (probe) instead of running all the tests |
 | `--prevent-cleanup` | Skip all cleanup at the end of the run and leave the device as it is, for debugging |
-| `--cleanup`         | Run no tests: only clean up what a `--prevent-cleanup` run left behind, using the same configuration. The cleanup script is written next to `--output` as `cleanup.sh`. Cannot be combined with `-x`, `-t`, `--tests` or `--prevent-cleanup`. |
+| `--cleanup`         | Run no tests: only clean up what a `--prevent-cleanup` run left behind, using the same configuration. The cleanup script is written next to `--output` as `cleanup.sh`. Cannot be combined with `-x`, `--tests` or `--prevent-cleanup`. |
 | `-n`, `--dry-run`   | Only generate the script; do not connect to the device                      |
 | `-v`, `--verbose`   | Show debug messages, including every command the script runs                |
 
@@ -654,7 +668,7 @@ nftestsuite --cleanup
 test case directory. It takes a comma-separated list; each entry is either:
 
 - a **name** (no `/` in it): `NAME` runs `NAME.yaml` (or `NAME.yml`) from the
-  test case directory (`-t`, default `conf/testcases/`). `NAME.yaml` works too;
+  test case directory (`testcases:`, see [Test cases](#test-cases)). `NAME.yaml` works too;
 - a **path** (any entry with a `/`): that file, absolute or relative to the
   current directory, even outside the test case directory. Use `./file.yaml`
   for a file in the current directory.
@@ -671,6 +685,7 @@ nftestsuite --tests ~/drafts/new-rule.yaml        # (a file of your own) outside
 # Several, mixing names and paths (spaces around entries are ignored)
 nftestsuite --tests "10-basicwan, conf/testcases/30-icmp.yaml"
 nftestsuite --tests 10-basicwan --tests 30-icmp   # same as --tests 10-basicwan,30-icmp
+nftestsuite -t 10-basicwan,30-icmp                # -t is short for --tests
 ```
 
 A name that is not found is reported with the files that were tried:

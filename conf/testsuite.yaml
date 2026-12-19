@@ -15,6 +15,11 @@ testsuite:
   # How many seconds a probe waits for a connection before deciding it timed out (default: 2)
   #probeTimeout: 2
 
+  # The directory with the test case files (*.yaml): absolute, or relative to the directory
+  # of this file (e.g. ./foo or ../../foo), not to the current directory.  To run only some
+  # test cases, or test case files from elsewhere, use --tests.  (default: testcases)
+  testcases: testcases
+
   # Each network is simulated using a network namespace
   networks:
     # Addresses can be IPv4, IPv6 or both.  The namespace gets a default route for each address

@@ -23,7 +23,7 @@ IFNAME_MAX_LEN = 15  # Linux IFNAMSIZ - 1
 DEFAULT_REMOTE_IFNAME = "eth0"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _KNOWN_KEYS = {"host", "port", "username", "password", "netcat", "ping", "probeTimeout",
-               "networks", "files", "hooks"}
+               "testcases", "networks", "files", "hooks"}
 # Settings of earlier versions that are no longer read: accepted with a
 # warning, and ignored.
 _RETIRED_KEYS = {
@@ -34,6 +34,7 @@ _RETIRED_KEYS = {
 }
 DEFAULT_NETCAT = "ncat"
 DEFAULT_PROBE_TIMEOUT = 2
+DEFAULT_TESTCASES_DIR = "testcases"  # relative to the directory of testsuite.yaml
 _LISTENER_KEYS = {"network", "host", "protocol", "port", "multicastGroup"}
 _PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect", "expectSource", "type", "ttl"}
 PROTOCOLS = ("tcp", "udp")  # listeners
@@ -122,6 +123,7 @@ class TestSuiteConfig:
     networks: tuple[Network, ...]
     files: tuple[FileCopy, ...]
     hooks: dict[str, tuple[str, ...]]
+    testcases_dir: Path
     ping: str = "ping"
 
     def network(self, name: str) -> Network | None:
@@ -251,6 +253,17 @@ def _parse_hooks(raw: Any) -> dict[str, tuple[str, ...]]:
     return hooks
 
 
+def _parse_testcases_dir(raw: Any, config_dir: Path) -> Path:
+    """testsuite.testcases: absolute, or relative to the directory of testsuite.yaml (not the CWD)."""
+    value = _expect(raw, str, "testcases")
+    if not value.strip():
+        raise ConfigError("testcases: must be a directory, e.g. 'testcases'")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = config_dir / path
+    return path.resolve()
+
+
 def _check_unique(networks: tuple[Network, ...]) -> None:
     seen: dict[str, str] = {}
     for net in networks:
@@ -286,6 +299,7 @@ def load_config(path: Path) -> TestSuiteConfig:
         raise ConfigError("probeTimeout: must be a whole number of seconds, at least 1")
 
     config_dir = path.resolve().parent
+    testcases_dir = _parse_testcases_dir(raw.get("testcases", DEFAULT_TESTCASES_DIR), config_dir)
     files = tuple(_parse_file(f, i, config_dir) for i, f in enumerate(_expect(raw.get("files") or [], list, "files")))
 
     config = TestSuiteConfig(
@@ -300,6 +314,7 @@ def load_config(path: Path) -> TestSuiteConfig:
         networks=networks,
         files=files,
         hooks=_parse_hooks(raw.get("hooks")),
+        testcases_dir=testcases_dir,
     )
     log.info(
         "Loaded configuration: host %s, %d network(s), %d file(s), %d hook command(s)",
@@ -508,8 +523,8 @@ def _parse_testcase(path: Path, networks: dict[str, Network]) -> TestCase:
 def load_testcases(directory: Path, config: TestSuiteConfig) -> list[TestCase]:
     """Load and validate the test case files, sorted by file name."""
     if not directory.is_dir():
-        log.warning("Test case directory %s does not exist; no test cases loaded", directory)
-        return []
+        raise ConfigError(f"test case directory {directory} does not exist (set it with testsuite.testcases "
+                          f"in the configuration)")
     networks = {net.name: net for net in config.networks}
     paths = sorted((p for p in directory.iterdir() if p.suffix in (".yaml", ".yml") and p.is_file()), key=lambda p: p.name)
     testcases = []

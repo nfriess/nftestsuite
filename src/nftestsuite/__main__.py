@@ -77,9 +77,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="nftestsuite", description="Run a netfilter test suite on an OpenWRT device.")
     parser.add_argument("-c", "--config", type=Path, default=Path("conf/testsuite.yaml"),
                         help="test suite configuration (default: %(default)s)")
-    parser.add_argument("-t", "--testcases", type=Path,
-                        help="test case directory (default: 'testcases' next to the config file)")
-    parser.add_argument("--tests", action="append", metavar="LIST",
+    parser.add_argument("-t", "--tests", action="append", metavar="LIST",
                         help="run only these test cases: a comma-separated list of test case names (NAME runs "
                              "NAME.yaml from the test case directory) and/or paths to test case files (any "
                              "entry containing a '/', e.g. ./mine.yaml); may be given more than once")
@@ -105,10 +103,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("--cleanup and --prevent-cleanup cannot be used together")
         if args.stop_on_failure:
             parser.error("-x/--stop-on-failure cannot be used with --cleanup, which runs no tests")
-        if args.testcases is not None:
-            parser.error("-t/--testcases cannot be used with --cleanup, which runs no tests")
         if args.tests is not None:
-            parser.error("--tests cannot be used with --cleanup, which runs no tests")
+            parser.error("-t/--tests cannot be used with --cleanup, which runs no tests")
     return args
 
 
@@ -228,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cleanup:
             # The test cases play no part in the cleanup
             return cleanup(args, config)
-        source_dir = args.testcases or config.path.parent / "testcases"
+        source_dir = config.testcases_dir
         if args.tests is not None:
             testcases = select_testcases(args.tests, source_dir, config)
         else:
