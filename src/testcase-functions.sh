@@ -10,8 +10,15 @@
 #   probe <network> <tcp|udp|icmp> <destination> <port> <accept|reject|timeout>
 #         [--source <address>] [--expect-source <address>]
 #         [--broadcast | --multicast <ttl>]
-#         [--destination-network <network>]                  (one or more)
+#         [--destination-network <network>]                  (zero or more)
+#   scan <network> tcp <target> <ports> --count <n> --host-timeout <seconds>
+#        --default <outcome> [--accept|--reject|--timeout <ports>]
+#        [--source <address>]                                (zero or more)
 #   testcase_finish
+#
+# Each probe is one test, and so is each scan call (one scanned target, see
+# run_scan); PROBE_COUNT is the number of tests.  A test case that scans also
+# sets SCAN_COUNT and NMAP.
 #
 # <network> is the name of a test network (which is also the name of its
 # network namespace), or "main" for the device's own network namespace.
@@ -54,8 +61,8 @@
 #    the multicast groups and removes the TTL and source-checking rules on
 #    exit, whether it passed, failed or was interrupted.
 #
-# Exit codes: 0 all probes passed, 1 at least one probe failed, 2 failed with
-# an error before all probes ran (e.g. a listener could not be started).
+# Exit codes: 0 all tests passed, 1 at least one test failed, 2 failed with
+# an error before all tests ran (e.g. a listener could not be started).
 #
 # Set by the main script in the environment:
 #   STOP_ON_FAILURE=1   stop at the first probe that fails
@@ -987,26 +994,296 @@ run_probe() {
 probe() {
 	PROBE_NUM=$((PROBE_NUM + 1))
 	run_probe "$PROBE_NUM" "$@"
-	case $? in
+	test_done $?
+}
+
+# not_run_text <first>: "probe 5 was not run" or "probes 5 to 9 were not run"
+# (tests rather than probes in a test case that also scans).
+not_run_text() {
+	if [ "$1" -eq "$PROBE_COUNT" ]; then
+		echo "$TEST_WORD $1 was not run"
+	else
+		echo "${TEST_WORD}s $1 to $PROBE_COUNT were not run"
+	fi
+}
+
+# test_done <status>: count the result of test PROBE_NUM (a probe or a scan
+# target): 0 passed, 1 failed, anything else an error (reason in PROBE_ERROR).
+test_done() {
+	case $1 in
 	0) PASSED=$((PASSED + 1)) ;;
 	1)
 		FAILED=$((FAILED + 1))
 		if [ "${STOP_ON_FAILURE:-0}" = 1 ] && [ "$PROBE_NUM" -lt "$PROBE_COUNT" ]; then
-			if [ "$((PROBE_NUM + 1))" -eq "$PROBE_COUNT" ]; then
-				log ERROR "Stopping at the first failure (--stop-on-failure): probe $PROBE_COUNT was not run"
-			else
-				log ERROR "Stopping at the first failure (--stop-on-failure): probes $((PROBE_NUM + 1)) to $PROBE_COUNT were not run"
-			fi
+			log ERROR "Stopping at the first failure (--stop-on-failure): $(not_run_text $((PROBE_NUM + 1)))"
 			exit 1
 		fi
 		;;
-	*)
-		if [ "$PROBE_NUM" -eq "$PROBE_COUNT" ]; then
-			abort_testcase "${PROBE_ERROR:-probe $PROBE_NUM failed with an error}, so probe $PROBE_NUM was not run"
-		fi
-		abort_testcase "${PROBE_ERROR:-probe $PROBE_NUM failed with an error}, so probes $PROBE_NUM to $PROBE_COUNT were not run"
-		;;
+	*) abort_testcase "${PROBE_ERROR:-$TEST_WORD $PROBE_NUM failed with an error}, so $(not_run_text "$PROBE_NUM")" ;;
 	esac
+}
+
+# ---------------------------------------------------------------------------
+# Scans (nmap)
+# ---------------------------------------------------------------------------
+
+# Set by a test case script that has scans: SCAN_COUNT (how many of its
+# PROBE_COUNT tests are scan targets) and NMAP (the nmap command).
+SCAN_COUNT=${SCAN_COUNT:-0}
+NMAP=${NMAP:-nmap}
+TEST_WORD=probe
+if [ "$SCAN_COUNT" -gt 0 ]; then
+	TEST_WORD=test
+fi
+
+# check_nmap: abort unless the nmap command exists.
+check_nmap() {
+	if ! command -v "${NMAP%% *}" >/dev/null 2>&1; then
+		abort_testcase "nmap command '${NMAP%% *}' not found (install the nmap package in a hook, or set 'nmap' in testsuite.yaml)"
+	fi
+	# shellcheck disable=SC2086 # NMAP may include options
+	log DEBUG "Using $($NMAP --version 2>&1 | head -n 1)"
+}
+
+# scan_outcomes <nmap XML file> <accept ports> <reject ports> <timeout ports> <default>:
+# compare every scanned port's outcome with the expected one.  The port lists
+# are nmap-style ("22,80,1000-2000", or empty).  Prints
+#   seen <number of ports nmap reported>
+#   got <outcome> <count> <ports>          one line per outcome
+#   diff <expected>|<got (state, reason)>|<ports>   one line per mismatch
+# nmap's XML has a <port> element for each port in a less common state, and
+# sums up the rest in <extraports state=...> with one <extrareasons
+# reason=... ports="1-21,23-1024"/> per reason (with --reason), so every
+# scanned port is accounted for.  nmap's state and reason are mapped to the
+# probes' outcomes:
+#   open (syn-ack)                           accept
+#   closed (reset)                           reject
+#   filtered with an ICMP error (e.g. port-unreach, admin-prohibited)  reject
+#   filtered with no-response                timeout
+# Any other state (e.g. unfiltered) is reported as it is and matches nothing.
+scan_outcomes() {
+	awk -v accept="$2" -v reject="$3" -v timeout="$4" -v dflt="$5" '
+	# expand <port list>: set ports[1..n] (returns n)
+	function expand(list,   n, k, parts, i, r, a, b, p) {
+		n = split(list, parts, ",")
+		k = 0
+		for (i = 1; i <= n; i++) {
+			if (parts[i] == "") continue
+			if (index(parts[i], "-")) { split(parts[i], r, "-"); a = r[1] + 0; b = r[2] + 0 }
+			else { a = parts[i] + 0; b = a }
+			for (p = a; p <= b; p++) ports[++k] = p
+		}
+		return k
+	}
+	function expect(list, outcome,   n, i) {
+		n = expand(list)
+		for (i = 1; i <= n; i++) want[ports[i]] = outcome
+	}
+	function attr(name,   len) {
+		if (!match($0, name "=\"[^\"]*\"")) return ""
+		len = length(name) + 2
+		return substr($0, RSTART + len, RLENGTH - len - 1)
+	}
+	function add(g, port) {
+		member[g, port] = 1
+		cnt[g]++
+		if (!(g in lo) || port < lo[g]) lo[g] = port
+		if (!(g in hi) || port > hi[g]) hi[g] = port
+	}
+	function record(port, state, reason,   got, wanted) {
+		if (state == "open") got = "accept"
+		else if (state == "closed") got = "reject"
+		else if (state == "filtered" && reason == "no-response") got = "timeout"
+		else if (state == "filtered") got = "reject"
+		else got = state
+		seen++
+		add("got " got, port)
+		wanted = (port in want) ? want[port] : dflt
+		if (got != wanted) add("diff " wanted "|" got " (" state ", " reason ")", port)
+	}
+	# ranges <group>: the group'"'"'s ports in order, as ranges ("1-21,23")
+	function ranges(g,   p, text, first) {
+		text = ""
+		first = -1
+		for (p = lo[g]; p <= hi[g] + 1; p++) {
+			if ((g, p) in member) { if (first < 0) first = p }
+			else if (first >= 0) {
+				text = text (text == "" ? "" : ",") (first == p - 1 ? first : first "-" (p - 1))
+				first = -1
+			}
+		}
+		return text
+	}
+	BEGIN { expect(accept, "accept"); expect(reject, "reject"); expect(timeout, "timeout") }
+	/<extraports / { xstate = attr("state") }
+	/<extrareasons / {
+		n = expand(attr("ports")); reason = attr("reason")
+		for (i = 1; i <= n; i++) record(ports[i], xstate, reason)
+	}
+	/<port protocol=/ { record(attr("portid") + 0, attr("state"), attr("reason")) }
+	END {
+		print "seen " seen + 0
+		for (g in cnt) {
+			if (substr(g, 1, 4) == "got ") print g " " cnt[g] " " ranges(g)
+			else print g "|" ranges(g)
+		}
+	}' "$1"
+}
+
+# run_scan <index> <network> <protocol> <target> <ports> [options]: scan one
+# target with nmap from the network's namespace and compare every port's
+# outcome with the expected one.
+#
+# Options: --count <number of ports in <ports>>, --host-timeout <seconds>,
+# --default <outcome>, --accept / --reject / --timeout <ports>,
+# --source <address>.
+#
+#   nmap -n -Pn -sS -T4 --max-retries 1 --reason --host-timeout <s>s
+#        -p <ports> -oX <file> [-6] [-S <source>] <target>
+#
+# -n: no DNS (see start_listeners); -Pn: no host discovery (a firewall may
+# drop pings, and the target is known to exist); -sS: SYN scan (needs root):
+# a port answers SYN-ACK (open), RST (closed) or nothing / an ICMP error
+# (filtered), and nmap resets open ports before a connection is made, so the
+# listeners never see a connection.  -T4 --max-retries 1: dropped ports are
+# given up on quickly (1024 mostly dropped ports take about 5 seconds, all
+# 65535 about 90).  --reason: the XML says why each port has its state, and
+# lists the ports it sums up (see scan_outcomes).  The script kills nmap if it
+# is still running 30 seconds after its host timeout.
+#
+# Returns 0 if every port matched, 1 if not, 2 on error (reason in
+# PROBE_ERROR).
+run_scan() {
+	_sc_ns="$2"
+	_sc_proto="$3"
+	_sc_dst="$4"
+	_sc_ports="$5"
+	shift 5
+	_sc_count=""
+	_sc_hto=60
+	_sc_default=timeout
+	_sc_accept=""
+	_sc_reject=""
+	_sc_timeout=""
+	_sc_src=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--count) _sc_count="$2" ;;
+		--host-timeout) _sc_hto="$2" ;;
+		--default) _sc_default="$2" ;;
+		--accept) _sc_accept="$2" ;;
+		--reject) _sc_reject="$2" ;;
+		--timeout) _sc_timeout="$2" ;;
+		--source) _sc_src="$2" ;;
+		*)
+			PROBE_ERROR="scan $PROBE_NUM has an unknown option $1"
+			return 2
+			;;
+		esac
+		shift 2
+	done
+	_sc_desc="scan $PROBE_NUM: $_sc_ns${_sc_src:+ ($_sc_src)} -> $_sc_dst $_sc_proto/$_sc_ports"
+	_sc_xml="$WORKDIR/scan_$PROBE_NUM.xml"
+	_sc_out="$WORKDIR/scan_$PROBE_NUM.out"
+	PROBE_ERROR=""
+
+	if [ "$LISTENER_COUNT" -gt 0 ] && ! wait_listeners; then
+		log ERROR "Listeners stopped listening before $_sc_desc"
+		PROBE_ERROR="a listener stopped listening"
+		return 2
+	fi
+
+	set -- -n -Pn -sS -T4 --max-retries 1 --reason --host-timeout "${_sc_hto}s" -p "$_sc_ports" -oX "$_sc_xml"
+	case "$_sc_dst" in
+	*:*) set -- "$@" -6 ;;
+	esac
+	if [ -n "$_sc_src" ]; then
+		set -- "$@" -S "$_sc_src"
+	fi
+	set -- "$@" "$_sc_dst"
+	_sc_cmd="$(ns_prefix "$_sc_ns")$NMAP $*"
+	log INFO "Scanning $_sc_dst $_sc_proto/$_sc_ports from $_sc_ns${_sc_src:+ ($_sc_src)} (${_sc_count:-?} ports)"
+	log DEBUG "+ $_sc_cmd"
+	_sc_started=$(date +%s)
+	# shellcheck disable=SC2086 # NMAP may include options
+	ns_spawn "$_sc_ns" $NMAP "$@" </dev/null >"$_sc_out" 2>&1 &
+	PROBE_PID=$!
+	_sc_ticks=0
+	_sc_max=$(((_sc_hto + 30) * TICKS_PER_SECOND))
+	while proc_running "$PROBE_PID"; do
+		if [ "$_sc_ticks" -ge "$_sc_max" ]; then
+			stop_probe
+			log ERROR "Could not run $_sc_desc: nmap was still running after $((_sc_hto + 30)) seconds"
+			log ERROR "  command: $_sc_cmd"
+			PROBE_ERROR="nmap did not finish scan $PROBE_NUM"
+			return 2
+		fi
+		sleep "$WAIT_STEP"
+		_sc_ticks=$((_sc_ticks + 1))
+	done
+	wait "$PROBE_PID"
+	_sc_rc=$?
+	PROBE_PID=""
+	_sc_secs=$(($(date +%s) - _sc_started))
+
+	if [ "$_sc_rc" -ne 0 ] || ! grep -q '</nmaprun>' "$_sc_xml" 2>/dev/null; then
+		log ERROR "Could not run $_sc_desc: nmap failed (exit code $_sc_rc)"
+		log ERROR "  command: $_sc_cmd"
+		grep -iE 'fail|error|warning|quitting|invalid|unknown|requires|not permitted|cannot' "$_sc_out" | tail -n 10 >"$_sc_out.diag"
+		if [ ! -s "$_sc_out.diag" ]; then
+			tail -n 10 "$_sc_out" >"$_sc_out.diag"
+		fi
+		log_file "nmap: " "$_sc_out.diag"
+		PROBE_ERROR="nmap could not run scan $PROBE_NUM"
+		return 2
+	fi
+
+	scan_outcomes "$_sc_xml" "$_sc_accept" "$_sc_reject" "$_sc_timeout" "$_sc_default" >"$_sc_out.res"
+	_sc_seen=$(sed -n 's/^seen //p' "$_sc_out.res")
+	if [ -n "$_sc_count" ] && [ "$_sc_seen" != "$_sc_count" ]; then
+		log ERROR "Could not run $_sc_desc: nmap reported $_sc_seen of the $_sc_count scanned ports"
+		log ERROR "  command: $_sc_cmd"
+		if grep -q 'timed out' "$_sc_out" "$_sc_xml" 2>/dev/null; then
+			log ERROR "  (nmap gave up on $_sc_dst after its host timeout of $_sc_hto seconds: scan fewer ports)"
+		fi
+		PROBE_ERROR="scan $PROBE_NUM was incomplete"
+		return 2
+	fi
+
+	# What was seen: the outcomes other than the default with their ports,
+	# the default one as a count
+	_sc_seenby=""
+	for _sc_outcome in accept reject timeout; do
+		_sc_line=$(grep "^got $_sc_outcome " "$_sc_out.res")
+		if [ -n "$_sc_line" ]; then
+			set -- $_sc_line
+			if [ "$_sc_outcome" = "$_sc_default" ]; then
+				_sc_seenby="${_sc_seenby:+$_sc_seenby; }$_sc_outcome: $3 other port(s)"
+			else
+				_sc_seenby="${_sc_seenby:+$_sc_seenby; }$_sc_outcome: $4"
+			fi
+		fi
+	done
+	# Any other nmap state (e.g. unfiltered) never matches, and shows up in
+	# the differences below
+	_sc_diff=$(sed -n 's/^diff //p' "$_sc_out.res" | sort | awk -F'|' '{
+		printf "%sexpected %s, got %s: %s", (NR > 1 ? "; " : ""), $1, $2, $3 }')
+	log DEBUG "Scan $PROBE_NUM took $_sc_secs second(s)"
+	if [ -z "$_sc_diff" ]; then
+		log INFO "PASS $_sc_desc: every port as expected ($_sc_seenby)"
+		return 0
+	fi
+	log ERROR "FAIL $_sc_desc: $_sc_diff"
+	record_result failure "$_sc_desc: $_sc_diff"
+	return 1
+}
+
+# scan <network> <protocol> <target> <ports> [options]: scan one target (one
+# test; see run_scan).
+scan() {
+	PROBE_NUM=$((PROBE_NUM + 1))
+	run_scan "$PROBE_NUM" "$@"
+	test_done $?
 }
 
 # ---------------------------------------------------------------------------
@@ -1073,19 +1350,28 @@ testcase_start() {
 		WAIT_TRIES=50
 		POLL_TRIES=5
 		PROBE_TICKS=$((PROBE_TIMEOUT * 10 + 5))
+		TICKS_PER_SECOND=10
 	else
 		WAIT_STEP=1
 		WAIT_TRIES=5
 		POLL_TRIES=1
 		PROBE_TICKS=$((PROBE_TIMEOUT + 1))
+		TICKS_PER_SECOND=1
 	fi
 
 	check_ncat
+	if [ "$SCAN_COUNT" -gt 0 ]; then
+		check_nmap
+	fi
 
 	# nftestsuite --cleanup finds leftovers by this prefix (TESTCASE_WORKDIR_PREFIX in scriptgen.py)
 	WORKDIR=$(mktemp -d /tmp/nftestsuite-tc.XXXXXX) || abort_testcase "could not create a temporary directory"
 
-	log INFO "Starting test case: $LISTENER_COUNT listener(s), $PROBE_COUNT probe(s)"
+	if [ "$SCAN_COUNT" -gt 0 ]; then
+		log INFO "Starting test case: $LISTENER_COUNT listener(s), $((PROBE_COUNT - SCAN_COUNT)) probe(s), $SCAN_COUNT scan target(s)"
+	else
+		log INFO "Starting test case: $LISTENER_COUNT listener(s), $PROBE_COUNT probe(s)"
+	fi
 	start_listeners
 	if [ "$LISTENER_COUNT" -gt 0 ] && ! wait_listeners; then
 		abort_testcase "not all listeners could be started, so no probes were run"
@@ -1094,10 +1380,10 @@ testcase_start() {
 
 testcase_finish() {
 	if [ "$FAILED" -eq 0 ]; then
-		log INFO "Test case PASSED: all $PASSED probe(s) behaved as expected"
+		log INFO "Test case PASSED: all $PASSED $TEST_WORD(s) behaved as expected"
 		exit 0
 	fi
-	log ERROR "Test case FAILED: $FAILED of $PROBE_COUNT probe(s) did not behave as expected"
+	log ERROR "Test case FAILED: $FAILED of $PROBE_COUNT $TEST_WORD(s) did not behave as expected"
 	exit 1
 }
 

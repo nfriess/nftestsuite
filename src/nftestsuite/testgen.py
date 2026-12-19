@@ -15,7 +15,7 @@ import datetime
 import shlex
 from pathlib import Path
 
-from .config import Listener, TestCase, TestSuiteConfig
+from .config import SCAN_OUTCOMES, Listener, Scan, TestCase, TestSuiteConfig, format_ports
 
 REMOTE_TESTCASE_DIR = "/tmp/testcases"
 
@@ -42,7 +42,7 @@ TESTCASE=@@NAME@@
 NC=@@NETCAT@@
 PING=@@PING@@
 PROBE_TIMEOUT=@@PROBE_TIMEOUT@@
-PROBE_COUNT=@@PROBE_COUNT@@
+PROBE_COUNT=@@PROBE_COUNT@@@@SCAN_VARS@@
 
 TESTCASE_LIB="$(dirname "$0")/@@LIB@@"
 if [ ! -f "$TESTCASE_LIB" ]; then
@@ -61,13 +61,15 @@ def listener_families(ln: Listener, tc: TestCase, config: TestSuiteConfig) -> li
     A listener bound to a host, or joined to a multicast group, has that
     address's family.  One without a host listens on all of its namespace's
     addresses (ncat opens an IPv4 and an IPv6 socket); it is waited for on
-    the families this test case's probes of the same protocol use, limited to
+    the families this test case's probes and scans of the same protocol use, limited to
     the families its test network has addresses in."""
     if ln.host is not None:
         return [ln.host.version]
     if ln.multicast_group is not None:
         return [ln.multicast_group.version]
-    wanted = sorted({p.destination.version for p in tc.probes if p.protocol == ln.protocol})
+    wanted = {p.destination.version for p in tc.probes if p.protocol == ln.protocol}
+    wanted |= {t.version for s in tc.scans if s.protocol == ln.protocol for t in s.targets}
+    wanted = sorted(wanted)
     net = config.network(ln.network)
     if net is not None and net.remote_addresses:
         wanted = [v for v in wanted if any(a.version == v for a in net.remote_addresses)]
@@ -111,8 +113,31 @@ def _body(tc: TestCase, config: TestSuiteConfig) -> list[str]:
         # icmp probes have no port: "-" keeps the arguments in place
         port = "-" if pr.port is None else str(pr.port)
         lines.append(f"probe {q(pr.network)} {pr.protocol} {q(str(pr.destination))} {port} {pr.expect}{opts}")
+    if tc.scans and tc.probes:
+        lines.append("")
+    for sc in tc.scans:
+        lines += _scan_lines(sc)
     lines += ["", "testcase_finish"]
     return lines
+
+
+def scan_host_timeout(sc: Scan) -> int:
+    """Seconds nmap may spend on one target (its --host-timeout).  On the
+    test device a TCP SYN scan of 1024 mostly dropped ports takes about 5
+    seconds; allow for far slower ones."""
+    return 60 + sc.port_count // 100
+
+
+def _scan_lines(sc: Scan) -> list[str]:
+    """One scan call per target: each target is one test."""
+    opts = f" --count {sc.port_count} --host-timeout {scan_host_timeout(sc)} --default {sc.default}"
+    for outcome in SCAN_OUTCOMES:
+        if outcome in sc.expect:
+            opts += f" --{outcome} {q(format_ports(sc.expect[outcome]))}"
+    if sc.source is not None:
+        opts += f" --source {q(str(sc.source))}"
+    return [f"scan {q(sc.network)} {sc.protocol} {q(str(target))} {q(format_ports(sc.ports))}{opts}"
+            for target in sc.targets]
 
 
 def generate_testcase_script(tc: TestCase, config: TestSuiteConfig) -> str:
@@ -123,7 +148,9 @@ def generate_testcase_script(tc: TestCase, config: TestSuiteConfig) -> str:
         "NETCAT": q(config.netcat),
         "PING": q(config.ping),
         "PROBE_TIMEOUT": str(config.probe_timeout),
-        "PROBE_COUNT": str(len(tc.probes)),
+        "PROBE_COUNT": str(tc.test_count),
+        # Only in test cases that scan, so the others are unchanged
+        "SCAN_VARS": f"\nSCAN_COUNT={sum(len(s.targets) for s in tc.scans)}\nNMAP={q(config.nmap)}" if tc.scans else "",
         "LIB": TESTCASE_LIB_NAME,
         "BODY": "\n".join(_body(tc, config)),
     }

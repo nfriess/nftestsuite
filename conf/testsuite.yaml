@@ -12,6 +12,8 @@ testsuite:
   #netcat: ncat
   # The ping command used by icmp probes (default: ping; busybox's is enough)
   #ping: ping
+  # The nmap command used by scans (default: nmap; the nmap package, installed by a hook below)
+  #nmap: nmap
   # How many seconds a probe waits for a connection before deciding it timed out (default: 2)
   #probeTimeout: 2
 
@@ -67,8 +69,8 @@ testsuite:
       - apk update
       # smcroute routes multicast between the test networks (conf/testcases/20-multicast.yaml);
       # ip6tables-nft is for the IPv6 rules in files/firewall.sh, ncat runs the listeners and probes,
-      # and procps-ng-pkill stops whatever the listeners leave behind
-      - apk add iptables-nft ip6tables-nft ip-tiny kmod-veth kmod-ipt-conntrack kmod-ipt-nat ncat procps-ng-pkill smcroute
+      # procps-ng-pkill stops whatever the listeners leave behind, and nmap runs the scans
+      - apk add iptables-nft ip6tables-nft ip-tiny kmod-veth kmod-ipt-conntrack kmod-ipt-nat ncat procps-ng-pkill smcroute nmap
       # Installing smcroute enables and starts its own service, with an example
       # configuration.  It would hold the kernel's multicast routing table, which
       # only one daemon can use, so keep it off; the test runs its own instance.

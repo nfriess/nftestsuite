@@ -22,7 +22,7 @@ HOOK_NAMES = SETUP_HOOKS + CLEANUP_HOOKS
 IFNAME_MAX_LEN = 15  # Linux IFNAMSIZ - 1
 DEFAULT_REMOTE_IFNAME = "eth0"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_KNOWN_KEYS = {"host", "port", "username", "password", "netcat", "ping", "probeTimeout",
+_KNOWN_KEYS = {"host", "port", "username", "password", "netcat", "ping", "nmap", "probeTimeout",
                "testcases", "networks", "files", "hooks"}
 # Settings of earlier versions that are no longer read: accepted with a
 # warning, and ignored.
@@ -35,8 +35,17 @@ _RETIRED_KEYS = {
 DEFAULT_NETCAT = "ncat"
 DEFAULT_PROBE_TIMEOUT = 2
 DEFAULT_TESTCASES_DIR = "testcases"  # relative to the directory of testsuite.yaml
+DEFAULT_NMAP = "nmap"
 _LISTENER_KEYS = {"network", "host", "protocol", "port", "multicastGroup"}
 _PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect", "expectSource", "type", "ttl"}
+_SCAN_KEYS = {"network", "source", "targets", "protocol", "ports", "expect"}
+# Scans (nmap): each scanned port's outcome, in the probes' vocabulary
+# (accept = open, reject = closed or an ICMP error, timeout = no answer)
+SCAN_OUTCOMES = ("accept", "reject", "timeout")
+_SCAN_EXPECT_KEYS = set(SCAN_OUTCOMES) | {"default"}
+SCAN_PROTOCOLS = ("tcp",)  # nmap's UDP scan cannot tell an open port from a dropped one
+DEFAULT_SCAN_PORTS = "1-1024"
+DEFAULT_SCAN_EXPECT = "timeout"
 PROTOCOLS = ("tcp", "udp")  # listeners
 # Probes can also ping: "icmp" sends an ICMP echo request (no port, no
 # listener: the destination's kernel answers it).
@@ -103,12 +112,38 @@ class Probe:
     destination_network: str | None = None
 
 
+PortRanges = tuple[tuple[int, int], ...]  # sorted, non-overlapping (first, last) ranges
+
+
+@dataclass(frozen=True)
+class Scan:
+    """An nmap scan of one or more targets.  Each target is one test: it
+    passes if every scanned port has the expected outcome."""
+    network: str
+    targets: tuple[IPAddress, ...]
+    protocol: str
+    ports: PortRanges  # everything scanned: 'ports' plus every port named under 'expect'
+    expect: dict[str, PortRanges]  # outcome -> ports with that outcome
+    default: str  # the outcome of every other scanned port
+    source: IPAddress | None = None
+
+    @property
+    def port_count(self) -> int:
+        return sum(last - first + 1 for first, last in self.ports)
+
+
 @dataclass(frozen=True)
 class TestCase:
     name: str
     path: Path
     listeners: tuple[Listener, ...]
     probes: tuple[Probe, ...]
+    scans: tuple[Scan, ...] = ()
+
+    @property
+    def test_count(self) -> int:
+        """How many tests the test case has: one per probe, one per scan target."""
+        return len(self.probes) + sum(len(s.targets) for s in self.scans)
 
 
 @dataclass(frozen=True)
@@ -125,6 +160,7 @@ class TestSuiteConfig:
     hooks: dict[str, tuple[str, ...]]
     testcases_dir: Path
     ping: str = "ping"
+    nmap: str = DEFAULT_NMAP
 
     def network(self, name: str) -> Network | None:
         """The test network with this name (None for MAIN_NETWORK or an unknown name)."""
@@ -310,6 +346,7 @@ def load_config(path: Path) -> TestSuiteConfig:
         password=password,
         netcat=_expect(raw.get("netcat", DEFAULT_NETCAT), str, "netcat"),
         ping=_expect(raw.get("ping", "ping"), str, "ping"),
+        nmap=_expect(raw.get("nmap", DEFAULT_NMAP), str, "nmap"),
         probe_timeout=probe_timeout,
         networks=networks,
         files=files,
@@ -498,6 +535,117 @@ def _parse_probe(raw: Any, networks: dict[str, Network], where: str) -> Probe:
     )
 
 
+def _merge_ranges(ranges: list[tuple[int, int]]) -> PortRanges:
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return tuple(merged)
+
+
+def _parse_port_list(value: Any, where: str) -> PortRanges:
+    """Ports as nmap writes them: a number, "1-1024,8080", or a list of
+    numbers and such strings."""
+    items = value if isinstance(value, list) else [value]
+    ranges = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            raise ConfigError(f"{where}: expected port numbers or ranges such as 22, '1-1024' or '22,80,8000-8100', got {item!r}")
+        for part in str(item).split(","):
+            part = part.strip()
+            first, sep, last = part.partition("-")
+            try:
+                lo = int(first)
+                hi = int(last) if sep else lo
+            except ValueError:
+                raise ConfigError(f"{where}: {part!r} is not a port or a range of ports (e.g. 22 or 1-1024)") from None
+            if not 1 <= lo <= hi <= 65535:
+                raise ConfigError(f"{where}: {part!r} is not a valid port or range (ports are 1 to 65535, low-high)")
+            ranges.append((lo, hi))
+    if not ranges:
+        raise ConfigError(f"{where}: no ports given")
+    return _merge_ranges(ranges)
+
+
+def format_ports(ranges: PortRanges) -> str:
+    """Port ranges as nmap's -p option takes them, e.g. 1-1024,8080."""
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+
+
+def _overlap(a: PortRanges, b: PortRanges) -> PortRanges:
+    return tuple((max(x1, y1), min(x2, y2)) for x1, x2 in a for y1, y2 in b if max(x1, y1) <= min(x2, y2))
+
+
+def _parse_scan(raw: Any, networks: dict[str, Network], where: str) -> Scan:
+    _expect(raw, dict, where)
+    _warn_unknown(raw, _SCAN_KEYS, where)
+    net = _parse_network_ref(raw.get("network"), networks, f"{where}.network")
+    protocol = raw.get("protocol", "tcp")
+    if protocol == "udp":
+        raise ConfigError(f"{where}.protocol: only tcp can be scanned: nmap cannot tell an open UDP port from one "
+                          "whose packets are dropped (both are 'open|filtered'), and UDP scans are very slow")
+    protocol = _parse_choice(protocol, SCAN_PROTOCOLS, f"{where}.protocol")
+
+    raw_targets = raw.get("targets")
+    if raw_targets is None:
+        raise ConfigError(f"{where}.targets: missing (the addresses to scan)")
+    raw_targets = raw_targets if isinstance(raw_targets, list) else [raw_targets]
+    if not raw_targets:
+        raise ConfigError(f"{where}.targets: no addresses given")
+    targets = []
+    for i, item in enumerate(raw_targets):
+        target = _parse_ip(item, f"{where}.targets[{i}]")
+        if target.is_multicast or target == _LIMITED_BROADCAST:
+            raise ConfigError(f"{where}.targets[{i}]: {target} is not a unicast address")
+        if net is not None and not any(a.version == target.version for a in net.remote_addresses):
+            raise ConfigError(f"{where}.network: network {net.name!r} has no IPv{target.version} address, so it "
+                              f"cannot scan {target} (add one to its remote ipaddress list in testsuite.yaml)")
+        if target in targets:
+            raise ConfigError(f"{where}.targets[{i}]: {target} is listed twice")
+        targets.append(target)
+
+    source = None
+    if raw.get("source") is not None:
+        source = _parse_ip(raw["source"], f"{where}.source")
+        _check_own_address(source, net, f"{where}.source", "no scan could be sent from it")
+        for target in targets:
+            if target.version != source.version:
+                raise ConfigError(f"{where}.source: {source} and the target {target} are not the same address "
+                                  "family (scan IPv4 and IPv6 targets in separate scans to give each a source)")
+
+    raw_expect = _expect(raw.get("expect") or {}, dict, f"{where}.expect")
+    for key in sorted(set(raw_expect) - _SCAN_EXPECT_KEYS):
+        raise ConfigError(f"{where}.expect: unknown key {key!r}; expected {', '.join(SCAN_OUTCOMES)} (lists of "
+                          "ports) and default")
+    default = _parse_choice(raw_expect.get("default", DEFAULT_SCAN_EXPECT), SCAN_OUTCOMES, f"{where}.expect.default")
+    expect: dict[str, PortRanges] = {}
+    for outcome in SCAN_OUTCOMES:
+        if raw_expect.get(outcome) is not None:
+            expect[outcome] = _parse_port_list(raw_expect[outcome], f"{where}.expect.{outcome}")
+    outcomes = list(expect)
+    for i, first in enumerate(outcomes):
+        for second in outcomes[i + 1:]:
+            both = _overlap(expect[first], expect[second])
+            if both:
+                raise ConfigError(f"{where}.expect: port(s) {format_ports(both)} are listed under both "
+                                  f"{first} and {second}")
+
+    ports = _parse_port_list(raw.get("ports", DEFAULT_SCAN_PORTS), f"{where}.ports")
+    # Every port named under expect is scanned, even if 'ports' leaves it out
+    ports = _merge_ranges(list(ports) + [r for ranges in expect.values() for r in ranges])
+    return Scan(
+        network=MAIN_NETWORK if net is None else net.name,
+        targets=tuple(targets),
+        protocol=protocol,
+        ports=ports,
+        expect=expect,
+        default=default,
+        source=source,
+    )
+
+
 def _parse_testcase(path: Path, networks: dict[str, Network]) -> TestCase:
     name = path.stem
     if not _NAME_RE.match(name):
@@ -506,7 +654,7 @@ def _parse_testcase(path: Path, networks: dict[str, Network]) -> TestCase:
         raise ConfigError(f"{path}: the name {name!r} is reserved for the shared test case functions")
     doc = _expect(_load_yaml(path), dict, str(path))
     raw = _expect(doc.get("testcase"), dict, f"{path}: testcase")
-    _warn_unknown(raw, {"listeners", "probe"}, f"{path}: testcase")
+    _warn_unknown(raw, {"listeners", "probe", "scan"}, f"{path}: testcase")
     listeners = tuple(
         _parse_listener(item, networks, f"{path}: listeners[{i}]")
         for i, item in enumerate(_expect(raw.get("listeners") or [], list, f"{path}: listeners"))
@@ -515,9 +663,13 @@ def _parse_testcase(path: Path, networks: dict[str, Network]) -> TestCase:
         _parse_probe(item, networks, f"{path}: probe[{i}]")
         for i, item in enumerate(_expect(raw.get("probe") or [], list, f"{path}: probe"))
     )
-    if not probes:
-        raise ConfigError(f"{path}: test case has no probes")
-    return TestCase(name=name, path=path, listeners=listeners, probes=probes)
+    scans = tuple(
+        _parse_scan(item, networks, f"{path}: scan[{i}]")
+        for i, item in enumerate(_expect(raw.get("scan") or [], list, f"{path}: scan"))
+    )
+    if not probes and not scans:
+        raise ConfigError(f"{path}: test case has no probes and no scans")
+    return TestCase(name=name, path=path, listeners=listeners, probes=probes, scans=scans)
 
 
 def load_testcases(directory: Path, config: TestSuiteConfig) -> list[TestCase]:
@@ -533,7 +685,8 @@ def load_testcases(directory: Path, config: TestSuiteConfig) -> list[TestCase]:
         if any(t.name == tc.name for t in testcases):
             raise ConfigError(f"{path}: duplicate test case name {tc.name!r}")
         testcases.append(tc)
-        log.debug("Loaded test case %s: %d listener(s), %d probe(s)", tc.name, len(tc.listeners), len(tc.probes))
+        log.debug("Loaded test case %s: %d listener(s), %d probe(s), %d scan(s)", tc.name, len(tc.listeners),
+                  len(tc.probes), len(tc.scans))
     log.info("Loaded %d test case(s) from %s", len(testcases), directory)
     return testcases
 
@@ -594,7 +747,8 @@ def select_testcases(entries: list[str], directory: Path, config: TestSuiteConfi
                               "are stored on the device by name, so their names must differ")
         by_name[tc.name] = tc
         log.info("Selected test case %s from %s", tc.name, path)
-        log.debug("Loaded test case %s: %d listener(s), %d probe(s)", tc.name, len(tc.listeners), len(tc.probes))
+        log.debug("Loaded test case %s: %d listener(s), %d probe(s), %d scan(s)", tc.name, len(tc.listeners),
+                  len(tc.probes), len(tc.scans))
     testcases = sorted(by_name.values(), key=lambda t: t.name)
     log.info("Selected %d test case(s) with --tests", len(testcases))
     return testcases

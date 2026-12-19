@@ -140,10 +140,12 @@ configuration works wherever you run `nftestsuite` from. An absolute path (or
 error. To run only some test cases, or test case files from elsewhere, use
 [`--tests`](#running-only-some-test-cases).
 
-The example configuration has four test cases, all commented:
+The example configuration has five test cases, all commented:
 
 - `10-basicwan.yaml`: TCP from `lan` to `wan`, accepted (with masquerading
   checked by `expectSource`), rejected and dropped, over IPv4 and IPv6;
+- `15-nmapwan.yaml`: the same rules checked with nmap port scans of the `wan`
+  host (see [Scans (nmap)](#scans-nmap));
 - `20-multicast.yaml`: multicast from `wan` into `lan` (see [Multicast](#multicast));
 - `30-icmp.yaml`: pings accepted, dropped and rejected (see [ICMP](#icmp-ping));
 - `40-broadcast.yaml`: UDP broadcasts between the router and `lan` (see
@@ -167,6 +169,9 @@ A test case has:
   | `reject`  | the connection was refused (TCP reset or an ICMP error such as port unreachable or admin prohibited; for `udp` too) |
   | `timeout` | there was no answer within `probeTimeout` seconds (e.g. DROP)     |
 
+- **`scan`**: nmap port scans, run after the probes (see
+  [Scans (nmap)](#scans-nmap)). A test case needs probes, scans or both.
+
 Every probe sends a unique token, and `accept` only passes if that token is
 received by one of the test case's own listeners. A TCP connection answered by
 something else (for instance a service on the router itself) is reported as
@@ -189,7 +194,7 @@ Probe keys:
 Listener keys: `network` (a configured network or `main`), `protocol`, `port`,
 and optionally `host` (an address to bind to) and `multicastGroup` (a group to
 join, see [Multicast](#multicast)). A listener without a `host` listens on
-IPv4, IPv6 or both, as the test case's probes need (see [IPv6](#ipv6)).
+IPv4, IPv6 or both, as the test case's probes and scans need (see [IPv6](#ipv6)).
 
 ### Checking the source address (SNAT and masquerading)
 
@@ -281,6 +286,93 @@ How it works:
 
 `icmp` probes must be unicast: `broadcast`, `multicast` and `ttl` are refused,
 as is a `port`.
+
+### Scans (nmap)
+
+A `scan:` section checks many ports at once with an nmap port scan, rather
+than one probe per port. Besides confirming that the allowed ports get
+through, a scan shows ports that are reachable but should not be. From
+`conf/testcases/15-nmapwan.yaml` (with the same listeners as
+`10-basicwan.yaml`):
+
+```yaml
+scan:
+  - network: lan
+    targets: 1.2.3.5
+    expect:
+      accept: [22, 80, 443]
+      reject: [1234]
+      default: timeout
+  - network: lan
+    source: fd00:10:1::51
+    targets: [2001:db8:1:2::5]
+    ports: 1-1024
+    expect:
+      accept: [22, 80, 443]
+      reject: [25, 1234]
+      default: timeout
+```
+
+| Key        | Required | Meaning                                                                 |
+|------------|----------|-------------------------------------------------------------------------|
+| `network`  | yes      | network to scan from: a configured network, or `main`                  |
+| `targets`  | yes      | one address or a list, IPv4 and/or IPv6                                 |
+| `ports`    | no       | ports to scan, as for nmap's `-p`: `1-1024` (the default), `22,80,8000-8100`, or a list. Every port listed under `expect` is scanned as well. |
+| `expect`   | no       | lists of ports (or ranges) under `accept`, `reject` and `timeout`, and `default`: the outcome of every other scanned port (default `timeout`) |
+| `source`   | no       | one of the network's addresses to scan from (all targets must be of its family) |
+| `protocol` | no       | `tcp`, the default and the only choice (see below)                      |
+
+Each port's result is put in the same words as a probe's:
+
+| Outcome   | nmap's state (reason)                                              |
+|-----------|---------------------------------------------------------------------|
+| `accept`  | open (syn-ack): a listener answered                                 |
+| `reject`  | closed (reset): nothing listens there, or a `REJECT --reject-with tcp-reset`; or filtered with an ICMP error (e.g. port-unreach, admin-prohibited): a `REJECT` |
+| `timeout` | filtered (no-response): e.g. a `DROP`                               |
+
+Each target is one test. It passes if every scanned port has its expected
+outcome; otherwise the failure lists exactly which ports differed:
+
+```
+FAIL scan 1: lan -> 1.2.3.5 tcp/1-1024,1234,8080: expected accept, got timeout (filtered, no-response): 8080; expected timeout, got accept (open, syn-ack): 443
+```
+
+A passing scan sums up what it saw:
+
+```
+PASS scan 1: lan -> 1.2.3.5 tcp/1-1024,1234: every port as expected (accept: 22,80,443; reject: 1234; timeout: 1021 other port(s))
+```
+
+Targets that should give different results need separate scans, as IPv4
+and IPv6 do above (only `ip6tables` rejects tcp/25).
+
+How it works and what to keep in mind:
+
+- **The scan.** Each target gets its own `nmap -n -Pn -sS -T4 --max-retries 1
+  --reason --host-timeout <t>s -p <ports> -oX <file> [-6] [-S <source>]
+  <target>`, in the network's namespace. `-sS` is a SYN scan: nmap resets an
+  open port before the connection is made, so the test case's listeners never
+  see a connection. `-Pn` skips host discovery (a firewall may drop pings).
+  The XML lists each port's state and reason; ports in the most common state
+  are given as ranges, so every scanned port is checked.
+- **Listeners.** A port is only `accept` if something listens on it, so a
+  scan needs the same listeners as the equivalent probes.
+- **`reject` vs closed.** A TCP reset looks the same whether the target has
+  nothing listening or the firewall sent it (`REJECT --reject-with
+  tcp-reset`). In the example, tcp/1234 is forwarded but nothing listens on
+  it, so it is `reject` just like IPv6 tcp/25, which `ip6tables` rejects.
+- **No `expectSource`.** nmap sees the reply, not where its SYN arrived, so a
+  scan cannot check SNAT. Use probes for that.
+- **TCP only.** nmap cannot tell an open UDP port from one whose datagrams are
+  dropped (both are `open|filtered`) without a reply from a real service, and
+  UDP scans are very slow.
+- **Run time.** On the test device, 1,025 mostly dropped ports took 5 to 6
+  seconds per target, and all 65,535 about 90 seconds. nmap gives up on a
+  target after `60 + ports/100` seconds (`--host-timeout`), and the test case
+  then stops with an error rather than report a partial scan.
+- **nmap.** The `nmap` command can be changed with `nmap:` in
+  `testsuite.yaml` (default `nmap`). A test case with scans checks for it
+  first and stops with an error if it is missing. Tested with nmap 7.95.
 
 ### The device itself: `network: main`
 
@@ -501,10 +593,11 @@ probe with its IPv6 counterpart.
   and `files/smcroute.conf` are IPv4 only.
 
 Test cases run in alphabetical order of their file names, so prefix them with
-numbers, as the examples do (`10-basicwan.yaml`, `20-multicast.yaml`,
+numbers, as the examples do (`10-basicwan.yaml`, `15-nmapwan.yaml`, `20-multicast.yaml`,
 `30-icmp.yaml`, `40-broadcast.yaml`), to control the order.
 The name `testcase-functions` is reserved for the shared functions file.
-Each probe counts as one **test**. By default every test in every test case is
+Each probe counts as one **test**, and so does each target of a
+[scan](#scans-nmap). By default every test in every test case is
 run, even after failures: each failure is reported as it happens, and the run
 ends with a summary that counts the tests and lists the failed ones. For
 example, with the example test cases, a firewall that rejects tcp/445 instead
@@ -594,6 +687,8 @@ On the device (OpenWRT):
   `expectSource` on them.
 - For [IPv6](#ipv6): `ip6tables` (`ip6tables-nft`) if the firewall script
   uses it.
+- For [scans](#scans-nmap): `nmap` (the `nmap` package, about 12 MiB installed;
+  `nmap-ssl` and `nmap-full` work too).
 - For [multicast](#multicast) probes only: an `ip` with the `autojoin` address
   flag (`ip-full` or `ip-tiny`), `nft` or iptables with the `TTL` target, and a
   multicast routing daemon such as `smcroute`.

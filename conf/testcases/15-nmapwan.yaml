@@ -1,0 +1,73 @@
+testcase:
+
+  # The same firewall rules as 10-basicwan.yaml, checked with nmap port scans
+  # instead of one probe per port: a scan also shows ports that are open but
+  # should not be (see README.md, "Scans (nmap)").
+  #
+  # The listeners are the same as in 10-basicwan.yaml.  A scan finds a port
+  # open only if something listens on it.  The tcp/22 listener has no host, so
+  # it listens on IPv4 and IPv6 (this test case scans both); the others are
+  # bound to one address each.
+  listeners:
+    - network: wan
+      protocol: tcp
+      port: 22
+    - network: wan
+      host: 1.2.3.5
+      protocol: tcp
+      port: 80
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 80
+    - network: wan
+      host: 1.2.3.5
+      protocol: tcp
+      port: 443
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 443
+
+  # Each scan runs nmap (a TCP SYN scan) from the given network against each
+  # of its targets; every target is one test.  It passes if every scanned
+  # port has the expected outcome, in the same words as a probe's expect:
+  #   accept  - the port is open (a listener answered)
+  #   reject  - the port is closed (a TCP reset: nothing listens there, or a
+  #             REJECT with tcp-reset) or an ICMP error came back (a REJECT)
+  #   timeout - no answer at all, e.g. a DROP rule
+  # Keys:
+  #   targets  - one or more addresses to scan, IPv4 and/or IPv6
+  #   ports    - what to scan, as for nmap's -p (default 1-1024); every port
+  #              listed under expect is scanned as well
+  #   expect   - lists of ports per outcome (accept, reject, timeout), and the
+  #              outcome of every other scanned port (default; default: timeout)
+  #   source   - which of the network's addresses to scan from (all targets
+  #              must then be of its family)
+  #   protocol - tcp (the default, and the only one: nmap cannot tell an open
+  #              UDP port from a dropped one)
+  # Targets with different expectations need separate scans, as IPv4 and IPv6
+  # do here (only IPv6 rejects tcp/25).  nmap sees the reply a port sends, not
+  # where the scan arrived from, so there is no expectSource.
+  scan:
+    # files/firewall.sh forwards tcp/22, 80, 443 and 1234 from lan to wan and
+    # drops the rest.  Nothing listens on tcp/1234, so the wan host itself
+    # resets it.
+    - network: lan
+      targets: 1.2.3.5
+      expect:
+        accept: [22, 80, 443]
+        reject: [1234]
+        default: timeout
+
+    # The same for IPv6, plus tcp/25, which ip6tables rejects with a TCP reset
+    # (indistinguishable from a closed port).  Scanned from lan's second
+    # address, to show 'source'.
+    - network: lan
+      source: fd00:10:1::51
+      targets: [2001:db8:1:2::5]
+      ports: 1-1024
+      expect:
+        accept: [22, 80, 443]
+        reject: [25, 1234]
+        default: timeout
