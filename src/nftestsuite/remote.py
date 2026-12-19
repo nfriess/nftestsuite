@@ -65,11 +65,15 @@ class ConnectionLost(RemoteError):
 
 
 class Device:
-    def __init__(self, host: str, port: int, username: str, password: str | None):
+    def __init__(self, host: str, port: int, username: str, password: str | None, sudo: bool = False):
         self.host = host
         self.port = port
         self.username = username
         self.password = password
+        # Prefix for the commands that need root: the scripts themselves and
+        # signals to them.  'sudo: true' in the configuration, for an SSH user
+        # other than root; -n: fail rather than wait for a password prompt.
+        self.privileged = "sudo -n " if sudo else ""
         self._client: paramiko.SSHClient | None = None
         self._run = TESTSUITE_RUN
 
@@ -165,6 +169,18 @@ class Device:
         status, output = self.run_bytes(command, timeout)
         return status, output.decode(errors="replace")
 
+    def check_sudo(self) -> None:
+        """With sudo, check that it works without a password (there is no terminal to ask on)."""
+        if not self.privileged:
+            return
+        status, output = self.run("sudo -n true")
+        if status != 0:
+            raise RemoteError(
+                f"'sudo: true' is set, but sudo -n does not work for {self.username} on {self.host} "
+                f"(exit status {status}: {output.strip()}). The scripts run without a terminal, so "
+                f"{self.username} needs passwordless sudo (NOPASSWD in sudoers), or connect as root instead"
+            )
+
     def upload(self, data: bytes, destination: str, mode: int = 0o644) -> None:
         dest = shlex.quote(destination)
         directory = shlex.quote(posixpath.dirname(destination) or "/")
@@ -196,7 +212,7 @@ class Device:
         """Send SIGTERM to the running test suite script so it cleans up."""
         pidfile = shlex.quote(REMOTE_PIDFILE)
         try:
-            status, output = self.run(f'pid=$(cat {pidfile}) && kill -TERM "$pid"')
+            status, output = self.run(f'pid=$(cat {pidfile}) && {self.privileged}kill -TERM "$pid"')
         except RemoteError as e:
             log.error("Could not signal the remote script: %s", e)
             return
@@ -210,19 +226,26 @@ class Device:
         reason, a wrapper writes its exit status to run.status.  setsid
         (when available) puts it in its own session, and HUP is ignored, so
         a dropped SSH connection cannot stop it.  follow_script follows it.
+        With sudo, only the script runs as root: the wrapper, and so the
+        log, status and PID files, stay the SSH user's.
         """
         self._run = run
         wrapper = (
             "trap '' HUP; "
             f"echo $$ > {shlex.quote(run.runner_pid)}; "
-            f"sh {shlex.quote(path)}; "
+            f"{self.privileged}sh {shlex.quote(path)}; "
             f"echo $? > {shlex.quote(run.status)}"
         )
         files = " ".join(shlex.quote(f) for f in (run.log, run.status, run.runner_pid))
         command = (
             f"rm -f {files}; "
             "if command -v setsid >/dev/null 2>&1; then SETSID=setsid; else SETSID=; fi; "
-            f"cd / && $SETSID sh -c {shlex.quote(wrapper)} </dev/null >{shlex.quote(run.log)} 2>&1 &"
+            # The redirections are on the subshell, so no process left
+            # running holds the SSH channel's output open.  (bash, a common
+            # login shell on Linux, would otherwise keep a backgrounded
+            # 'cd / && ...' list as a subshell with the channel's stdout,
+            # and the SSH command would not return until the script ended.)
+            f"( cd / && exec $SETSID sh -c {shlex.quote(wrapper)} ) </dev/null >{shlex.quote(run.log)} 2>&1 &"
         )
         status, output = self.run(command)
         if status != 0:

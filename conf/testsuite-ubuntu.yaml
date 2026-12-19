@@ -1,0 +1,88 @@
+testsuite:
+
+  # The hostname or IP to connect to the device being tested
+  host: 192.168.1.95
+  username: ubuntu
+  # Run the test suite's scripts (and so the hooks) as root with 'sudo -n', for a user other
+  # than root.  Creating network namespaces and veths, the firewall and nmap's scans need root.
+  # The user needs passwordless sudo (NOPASSWD), as there is no terminal to ask for a password.
+  sudo: true
+  # Optional password.  If not set, then it is assumed that an SSH key is configured for passwordless login.
+  # password: secret
+
+  # The ncat command used by test cases for listeners and probes, IPv4 and IPv6 (default: ncat).
+  # It must be ncat, from Nmap (the "ncat" package, installed by a beforeNetworkSetup hook below);
+  # other netcats lack the options the listeners rely on.
+  #netcat: ncat
+  # The ping command used by icmp probes (default: ping; busybox's is enough)
+  #ping: ping
+  # The nmap command used by scans (default: nmap; the nmap package, installed by a hook below)
+  #nmap: nmap
+  # How many seconds a probe waits for a connection before deciding it timed out (default: 2)
+  #probeTimeout: 2
+
+  # The directory with the test case files (*.yaml): absolute, or relative to the directory
+  # of this file (e.g. ./foo or ../../foo), not to the current directory.  To run only some
+  # test cases, or test case files from elsewhere, use --tests.  (default: testcases)
+  testcases: testcases
+
+  # Each network is simulated using a network namespace
+  networks:
+    # Addresses can be IPv4, IPv6 or both.  The namespace gets a default route for each address
+    # family via the device's address of that family.  IPv6 addresses skip duplicate address
+    # detection, so they are usable at once.
+    - name: lan # The name of the network namespace
+      local:
+        ifname: testlan           # The veth name from the main namespace
+        ipaddress:                # The IP address(es) to assign to the veth
+          - 10.10.1.1/24
+          - fd00:10:1::1/64       # IPv6: a ULA (private) prefix for the internal network
+      remote:
+        ipaddress:                # The IP addreses to assign to the veth inside the network namespace
+          - 10.10.1.50/24
+          - 10.10.1.51/24
+          - fd00:10:1::50/64
+          - fd00:10:1::51/64
+        #ifname: innerlan         # Optional veth name from the network namespace
+        #defaultRoute: false       # Optional flag to prevent the default route for the network namespace
+    - name: wan
+      local:
+        ifname: testwan
+        ipaddress:
+          - 1.2.3.4/24
+          - 2001:db8:1:2::4/64    # IPv6: the documentation prefix, standing in for a public network
+      remote:
+        ipaddress:
+          - 1.2.3.5/24
+          - 2001:db8:1:2::5/64
+
+  # A list of files to copy to the device being tested
+  files:
+    # files/firewall.sh is for OpenWRT: it accepts the management network only on br-lan and
+    # would cut this host's SSH connection.  This one accepts everything not from a test network.
+    - files/firewall-ubuntu.sh:/tmp/firewall-ubuntu.sh
+    # Multicast routing for conf/testcases/20-multicast.yaml (see the hooks below)
+    - files/smcroute.sh:/tmp/smcroute.sh
+    - files/smcroute.conf:/tmp/nftestsuite-smcroute.conf
+
+  hooks:
+
+    # The hooks run as root (sudo: true above), so they need no sudo of their own
+    setupFirewall:
+      - sh /tmp/firewall-ubuntu.sh start
+    cleanupFirewall:
+      - sh /tmp/firewall-ubuntu.sh stop
+    beforeNetworkSetup:
+      - apt-get -q update
+      - DEBIAN_FRONTEND=noninteractive apt-get -q install -y iptables nftables iproute2 smcroute nmap ncat
+      # Only one multicast routing daemon can run at a time (see files/smcroute.sh)
+      - systemctl disable smcroute; systemctl stop smcroute
+    beforeTestSuite:
+      - echo "Before testsuite hook"
+      # Multicast routing needs the test networks' interfaces, which exist from step 2 on
+      - sh /tmp/smcroute.sh start
+    afterTestSuite:
+      - echo "After testsuite hook"
+      - sh /tmp/smcroute.sh stop
+    afterNetworkCleanup:
+      - echo "After networks hook"

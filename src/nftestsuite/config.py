@@ -22,7 +22,7 @@ HOOK_NAMES = SETUP_HOOKS + CLEANUP_HOOKS
 IFNAME_MAX_LEN = 15  # Linux IFNAMSIZ - 1
 DEFAULT_REMOTE_IFNAME = "eth0"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_KNOWN_KEYS = {"host", "port", "username", "password", "netcat", "ping", "nmap", "probeTimeout",
+_KNOWN_KEYS = {"host", "port", "username", "password", "sudo", "netcat", "ping", "nmap", "probeTimeout",
                "testcases", "networks", "files", "hooks"}
 # Settings of earlier versions that are no longer read: accepted with a
 # warning, and ignored.
@@ -161,6 +161,7 @@ class TestSuiteConfig:
     testcases_dir: Path
     ping: str = "ping"
     nmap: str = DEFAULT_NMAP
+    sudo: bool = False  # run the generated scripts with 'sudo -n' (a non-root SSH user)
 
     def network(self, name: str) -> Network | None:
         """The test network with this name (None for MAIN_NETWORK or an unknown name)."""
@@ -326,6 +327,7 @@ def load_config(path: Path) -> TestSuiteConfig:
     password = raw.get("password")
     if password is not None:
         password = str(_expect(password, (str, int), "password"))
+    sudo = _expect(raw.get("sudo", False), bool, "sudo")
 
     networks = tuple(_parse_network(n, i) for i, n in enumerate(_expect(raw.get("networks") or [], list, "networks")))
     _check_unique(networks)
@@ -344,6 +346,7 @@ def load_config(path: Path) -> TestSuiteConfig:
         port=port,
         username=_expect(raw.get("username", "root"), str, "username"),
         password=password,
+        sudo=sudo,
         netcat=_expect(raw.get("netcat", DEFAULT_NETCAT), str, "netcat"),
         ping=_expect(raw.get("ping", "ping"), str, "ping"),
         nmap=_expect(raw.get("nmap", DEFAULT_NMAP), str, "nmap"),

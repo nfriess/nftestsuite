@@ -5,6 +5,9 @@ testsuite:
   username: root
   # Optional password.  If not set, then it is assumed that an SSH key is configured for passwordless login.
   password: secret
+  # Run the scripts on the device as root with 'sudo -n', for a user other than root with
+  # passwordless sudo (default: false).  See README.md, "Other Linux hosts".
+  #sudo: false
 
   # The ncat command used by test cases for listeners and probes, IPv4 and IPv6 (default: ncat).
   # It must be ncat, from Nmap (the "ncat" package, installed by a beforeNetworkSetup hook below);

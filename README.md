@@ -1,6 +1,7 @@
 # nftestsuite
 
-A tool for testing Linux netfilter (firewall) scripts on an OpenWRT device.
+A tool for testing Linux netfilter (firewall) scripts on an OpenWRT device
+(or another Linux host, see [Other Linux hosts](#other-linux-hosts)).
 
 nftestsuite builds a small virtual test network on the device itself: each
 configured network (e.g. `lan`, `wan`) becomes a Linux network namespace
@@ -676,8 +677,9 @@ On your workstation:
 
 On the device (OpenWRT):
 
-- SSH access as `root` (or another user able to manage network namespaces),
-  either with an SSH key or a password
+- SSH access as `root` (or as a user with passwordless sudo and `sudo: true`,
+  see [Other Linux hosts](#other-linux-hosts)), either with an SSH key or a
+  password
 - An `ip` command with network namespace support (`ip netns`), the
   `kmod-veth` kernel module and ncat (`ncat`, which pulls in `libpcap1`; see
   [ncat](#ncat)), plus `pkill` (`procps-ng-pkill`) for the cleanup. These can
@@ -720,6 +722,61 @@ For SSH key authentication, leave `password:` unset. Your SSH agent and the
 default keys in `~/.ssh/` are used. Host keys are checked against
 `~/.ssh/known_hosts`. An unknown host only produces a warning, but a host
 whose key has *changed* is refused.
+
+The scripts need root on the device: they create network namespaces and
+veths, the firewall hooks load rules, and scans use raw sockets. Connect as
+`root`, or, as a user with passwordless sudo, set `sudo: true`:
+
+```yaml
+testsuite:
+  username: tester
+  sudo: true   # run the scripts on the device with 'sudo -n' (default: false)
+```
+
+With `sudo: true` the test suite script (and the cleanup script) run as root
+with `sudo -n`, and so do the hooks, which therefore need no `sudo` of their
+own. The log, status and runner PID files in `/tmp` stay the SSH user's.
+Before uploading anything, nftestsuite checks that `sudo -n true` works and
+stops with exit code 100 if it does not: there is no terminal to ask for a
+password on, so the user needs `NOPASSWD` in sudoers.
+
+### Other Linux hosts
+
+nftestsuite was written for OpenWRT, but runs on other Linux hosts too (e.g.
+Debian or Ubuntu), with their `/bin/sh` (e.g. dash). Things to change from
+the example configuration:
+
+- Unless you log in as `root`, set `sudo: true` (see above).
+- Install the tools with the distribution's package manager in a
+  `beforeNetworkSetup` hook, non-interactively, e.g.
+  `DEBIAN_FRONTEND=noninteractive apt-get install -y iproute2 iptables nftables ncat nmap smcroute`.
+  For multicast, also stop and disable the distribution's own `smcroute`
+  service there (`systemctl disable smcroute; systemctl stop smcroute`), as
+  only one multicast routing daemon can run at a time.
+- **Do not use `files/firewall.sh`.** It is for OpenWRT: it accepts input
+  only from `lo` and `br-lan` and drops everything else, so on a host whose
+  SSH connection arrives on another interface it cuts that connection and
+  locks you out until the rules are removed from the console.
+  `files/firewall-linux.sh` has the same rules for the test networks, but
+  accepts everything that does not arrive on a test network's veth (any
+  interface not matching `test+`), before it sets the input policy to DROP.
+  Its `stop` argument, for the `cleanupFirewall` hook, removes the rules
+  again, sets every policy to ACCEPT and restores IP forwarding. Both scripts
+  flush every iptables table, so neither suits a host whose own iptables
+  rules (e.g. ufw's or Docker's) must stay.
+- Whatever firewall you test, make sure it still accepts SSH from your
+  workstation on the interface it arrives on (see
+  [Surviving network interruptions](#surviving-network-interruptions)).
+
+```yaml
+  files:
+    - files/firewall-linux.sh:/tmp/firewall-linux.sh
+  hooks:
+    setupFirewall:
+      - sh /tmp/firewall-linux.sh start
+    cleanupFirewall:
+      - sh /tmp/firewall-linux.sh stop
+```
 
 ## Usage
 
@@ -869,7 +926,8 @@ behave as expected) or 2 (failed with an error before all probes ran).
 ```
 conf/testsuite.yaml        example test suite configuration
 conf/testcases/            test case files
-files/                     example files copied to the device
+files/                     example files copied to the device (firewall.sh for
+                           OpenWRT, firewall-linux.sh for other Linux hosts)
 build/                     generated scripts and device output (created on each run)
 src/testcase-functions.sh  shell functions shared by every test case script
 src/nftestsuite/

@@ -12,7 +12,7 @@ from typing import TextIO
 
 from .config import ConfigError, TestSuiteConfig, load_config, load_testcases, select_testcases
 from .exitcodes import ExitCode, describe
-from .remote import CLEANUP_RUN, TESTSUITE_RUN, Device, RemoteError, RemoteRun
+from .remote import CLEANUP_RUN, TESTSUITE_RUN, ConnectionLost, Device, RemoteError, RemoteRun
 from .scriptgen import (
     REMOTE_CLEANUP_SCRIPT_PATH,
     REMOTE_PIDFILE,
@@ -136,7 +136,7 @@ def run_on_device(
     the configured files are always uploaded, as hooks may need them.
     """
     try:
-        device = Device(config.host, config.port, config.username, config.password)
+        device = Device(config.host, config.port, config.username, config.password, config.sudo)
         device.connect()
     except RemoteError as e:
         log.error("%s", e)
@@ -147,7 +147,17 @@ def run_on_device(
         # in progress: wiping its test case directory would break it.
         pidfile = shlex.quote(REMOTE_PIDFILE)
         try:
-            status, _ = device.run(f'[ -f {pidfile} ] && kill -0 "$(cat {pidfile})" 2>/dev/null')
+            device.check_sudo()
+        except ConnectionLost as e:
+            log.error("%s", e)
+            return ExitCode.CONNECTION_ERROR
+        except RemoteError as e:
+            log.error("%s", e)
+            return ExitCode.CONFIG_ERROR
+        try:
+            # With sudo the script runs as root, and an unprivileged kill -0
+            # fails on it (EPERM) even when it is running.
+            status, _ = device.run(f'[ -f {pidfile} ] && {device.privileged}kill -0 "$(cat {pidfile})" 2>/dev/null')
         except RemoteError as e:
             log.error("%s", e)
             return ExitCode.CONNECTION_ERROR
