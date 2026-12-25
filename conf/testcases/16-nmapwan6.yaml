@@ -1,0 +1,60 @@
+testcase:
+
+  # Every TCP port, 1-65535, over IPv6, checked with nmap scans that set
+  # minRate (see README.md, "Scans (nmap)").
+  #
+  # minRate is nmap's --min-rate: send at least that many packets per
+  # second.  Without it, nmap slows down for ports that never answer, and a
+  # target that answers on no port at all is the slowest: nmap has no
+  # replies to time its probes by.  Measured on the OpenWRT test device
+  # without minRate:
+  #   - lan -> wan host (5 ports answer): all 65535 ports in 88 seconds
+  #   - wan -> the router (nothing answers): 1-1024 took 22 seconds, and
+  #     1-10000 was given up on at the host timeout (160 seconds)
+  #   - wan -> a lan host (nothing answers): even 1-1024 was given up on at
+  #     the host timeout (70 seconds)
+  # With minRate 5000, each of the scans below takes about 27 seconds.
+  #
+  # nmap sends each port that does not answer twice, so a scan takes about
+  # 2 x ports / minRate seconds.  Too high a rate can lose replies: a lost
+  # SYN-ACK or reset makes its port look like a timeout.  The third scan
+  # checks that the open and closed ports are still seen at this rate.
+
+  # For the third scan, as in 15-nmapwan.yaml: a scan sees a port as open
+  # only if something listens on it
+  listeners:
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 22
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 80
+    - network: wan
+      host: 2001:db8:1:2::5
+      protocol: tcp
+      port: 443
+
+  scan:
+    # Nothing from wan reaches the router itself (its INPUT policy drops) or
+    # a lan host (its FORWARD policy drops; only replies to lan's own
+    # connections are let in).  Each target is one test.
+    - network: wan
+      targets: [2001:db8:1:2::4, fd00:10:1::50]
+      ports: 1-65535
+      minRate: 5000
+      expect:
+        default: timeout
+
+    # From lan to the wan host, only the forwarded ports answer (tcp/1234 is
+    # forwarded, but nothing listens on it) and ip6tables rejects tcp/25:
+    # the same as 15-nmapwan.yaml, for all ports
+    - network: lan
+      targets: 2001:db8:1:2::5
+      ports: 1-65535
+      minRate: 5000
+      expect:
+        accept: [22, 80, 443]
+        reject: [25, 1234]
+        default: timeout

@@ -141,12 +141,14 @@ configuration works wherever you run `nftestsuite` from. An absolute path (or
 error. To run only some test cases, or test case files from elsewhere, use
 [`--tests`](#running-only-some-test-cases).
 
-The example configuration has five test cases, all commented:
+The example configuration has six test cases, all commented:
 
 - `10-basicwan.yaml`: TCP from `lan` to `wan`, accepted (with masquerading
   checked by `expectSource`), rejected and dropped, over IPv4 and IPv6;
 - `15-nmapwan.yaml`: the same rules checked with nmap port scans of the `wan`
   host (see [Scans (nmap)](#scans-nmap));
+- `16-nmapwan6.yaml`: all 65,535 TCP ports over IPv6, from `wan` to the
+  router and a `lan` host and from `lan` to `wan`, scanned with `minRate`;
 - `20-multicast.yaml`: multicast from `wan` into `lan` (see [Multicast](#multicast));
 - `30-icmp.yaml`: pings accepted, dropped and rejected (see [ICMP](#icmp-ping));
 - `40-broadcast.yaml`: UDP broadcasts between the router and `lan` (see
@@ -322,6 +324,7 @@ scan:
 | `expect`   | no       | lists of ports (or ranges) under `accept`, `reject` and `timeout`, and `default`: the outcome of every other scanned port (default `timeout`) |
 | `source`   | no       | one of the network's addresses to scan from (all targets must be of its family) |
 | `protocol` | no       | `tcp`, the default and the only choice (see below)                      |
+| `minRate`  | no       | send at least this many packets per second (nmap's `--min-rate`), a whole number; for large scans of targets that drop most ports (see **Run time** below). Default: nmap's own pacing |
 
 Each port's result is put in the same words as a probe's:
 
@@ -350,12 +353,13 @@ and IPv6 do above (only `ip6tables` rejects tcp/25).
 How it works and what to keep in mind:
 
 - **The scan.** Each target gets its own `nmap -n -Pn -sS -T4 --max-retries 1
-  --reason --host-timeout <t>s -p <ports> -oX <file> [-6] [-S <source>]
-  <target>`, in the network's namespace. `-sS` is a SYN scan: nmap resets an
-  open port before the connection is made, so the test case's listeners never
-  see a connection. `-Pn` skips host discovery (a firewall may drop pings).
-  The XML lists each port's state and reason; ports in the most common state
-  are given as ranges, so every scanned port is checked.
+  --reason --host-timeout <t>s [--min-rate <minRate>] -p <ports> -oX <file>
+  [-6] [-S <source>] <target>`, in the network's namespace. `-sS` is a SYN
+  scan: nmap resets an open port before the connection is made, so the test
+  case's listeners never see a connection. `-Pn` skips host discovery (a
+  firewall may drop pings). The XML lists each port's state and reason; ports
+  in the most common state are given as ranges, so every scanned port is
+  checked.
 - **Listeners.** A port is only `accept` if something listens on it, so a
   scan needs the same listeners as the equivalent probes.
 - **`reject` vs closed.** A TCP reset looks the same whether the target has
@@ -367,10 +371,29 @@ How it works and what to keep in mind:
 - **TCP only.** nmap cannot tell an open UDP port from one whose datagrams are
   dropped (both are `open|filtered`) without a reply from a real service, and
   UDP scans are very slow.
-- **Run time.** On the test device, 1,025 mostly dropped ports took 5 to 6
-  seconds per target, and all 65,535 about 90 seconds. nmap gives up on a
-  target after `60 + ports/100` seconds (`--host-timeout`), and the test case
-  then stops with an error rather than report a partial scan.
+- **Run time.** nmap gives up on a target after `60 + ports/100` seconds
+  (`--host-timeout`), and the test case then stops with an error rather than
+  report a partial scan. How long a scan takes depends on how many ports
+  answer. On the OpenWRT test device, scanning the `wan` host from `lan`
+  (a few ports answer, the rest are dropped) took 5 to 6 seconds for 1,025
+  ports and about 90 seconds for all 65,535. A target that answers on no
+  port at all, e.g. one behind a DROP policy, is far slower, as nmap has no
+  replies to pace itself by: from `wan`, 1,024 ports of the router took 22
+  seconds, and a `lan` host could not be scanned even for 1,024 ports
+  within the host timeout.
+- **`minRate`.** For such scans, set `minRate`: nmap then sends at least
+  that many packets per second (`--min-rate`). Each port that does not
+  answer is sent twice (`--max-retries 1`), so a scan of mostly dropped
+  ports takes about `2 × ports / minRate` seconds: all 65,535 ports at 5,000
+  take about 27 seconds, whether or not the target answers on any port.
+  `conf/testcases/16-nmapwan6.yaml` scans every port this way. A rate the
+  device or the network cannot keep up with loses packets, and a lost
+  SYN-ACK or reset makes its port look like `timeout`: a scan that expects
+  `accept` or `reject` ports then fails, and one that expects only
+  `timeout` can miss a port that should not answer. Keep the rate moderate
+  (1,000 to 5,000), and check it once with a scan that has open and closed
+  ports, as the example does. Without `minRate`, nmap paces itself, and a
+  small `minRate` (below the rate nmap would choose anyway) changes nothing.
 - **nmap.** The `nmap` command can be changed with `nmap:` in
   `testsuite.yaml` (default `nmap`). A test case with scans checks for it
   first and stops with an error if it is missing. Tested with nmap 7.95.
@@ -594,8 +617,8 @@ probe with its IPv6 counterpart.
   and `files/smcroute.conf` are IPv4 only.
 
 Test cases run in alphabetical order of their file names, so prefix them with
-numbers, as the examples do (`10-basicwan.yaml`, `15-nmapwan.yaml`, `20-multicast.yaml`,
-`30-icmp.yaml`, `40-broadcast.yaml`), to control the order.
+numbers, as the examples do (`10-basicwan.yaml`, `15-nmapwan.yaml`, `16-nmapwan6.yaml`,
+`20-multicast.yaml`, `30-icmp.yaml`, `40-broadcast.yaml`), to control the order.
 The name `testcase-functions` is reserved for the shared functions file.
 Each probe counts as one **test**, and so does each target of a
 [scan](#scans-nmap). By default every test in every test case is

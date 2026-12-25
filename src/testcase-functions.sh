@@ -1136,10 +1136,10 @@ scan_outcomes() {
 #
 # Options: --count <number of ports in <ports>>, --host-timeout <seconds>,
 # --default <outcome>, --accept / --reject / --timeout <ports>,
-# --source <address>.
+# --source <address>, --min-rate <packets per second>.
 #
 #   nmap -n -Pn -sS -T4 --max-retries 1 --reason --host-timeout <s>s
-#        -p <ports> -oX <file> [-6] [-S <source>] <target>
+#        [--min-rate <n>] -p <ports> -oX <file> [-6] [-S <source>] <target>
 #
 # -n: no DNS (see start_listeners); -Pn: no host discovery (a firewall may
 # drop pings, and the target is known to exist); -sS: SYN scan (needs root):
@@ -1148,8 +1148,10 @@ scan_outcomes() {
 # listeners never see a connection.  -T4 --max-retries 1: dropped ports are
 # given up on quickly (1024 mostly dropped ports take about 5 seconds, all
 # 65535 about 90).  --reason: the XML says why each port has its state, and
-# lists the ports it sums up (see scan_outcomes).  The script kills nmap if it
-# is still running 30 seconds after its host timeout.
+# lists the ports it sums up (see scan_outcomes).  --min-rate: send at least
+# that many packets per second, for large scans of dropped ports, which nmap
+# otherwise slows down for.  The script kills nmap if it is still running 30
+# seconds after its host timeout.
 #
 # Returns 0 if every port matched, 1 if not, 2 on error (reason in
 # PROBE_ERROR).
@@ -1166,6 +1168,7 @@ run_scan() {
 	_sc_reject=""
 	_sc_timeout=""
 	_sc_src=""
+	_sc_rate=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--count) _sc_count="$2" ;;
@@ -1175,6 +1178,7 @@ run_scan() {
 		--reject) _sc_reject="$2" ;;
 		--timeout) _sc_timeout="$2" ;;
 		--source) _sc_src="$2" ;;
+		--min-rate) _sc_rate="$2" ;;
 		*)
 			PROBE_ERROR="scan $PROBE_NUM has an unknown option $1"
 			return 2
@@ -1193,7 +1197,11 @@ run_scan() {
 		return 2
 	fi
 
-	set -- -n -Pn -sS -T4 --max-retries 1 --reason --host-timeout "${_sc_hto}s" -p "$_sc_ports" -oX "$_sc_xml"
+	set -- -n -Pn -sS -T4 --max-retries 1 --reason --host-timeout "${_sc_hto}s"
+	if [ -n "$_sc_rate" ]; then
+		set -- "$@" --min-rate "$_sc_rate"
+	fi
+	set -- "$@" -p "$_sc_ports" -oX "$_sc_xml"
 	case "$_sc_dst" in
 	*:*) set -- "$@" -6 ;;
 	esac
@@ -1202,7 +1210,7 @@ run_scan() {
 	fi
 	set -- "$@" "$_sc_dst"
 	_sc_cmd="$(ns_prefix "$_sc_ns")$NMAP $*"
-	log INFO "Scanning $_sc_dst $_sc_proto/$_sc_ports from $_sc_ns${_sc_src:+ ($_sc_src)} (${_sc_count:-?} ports)"
+	log INFO "Scanning $_sc_dst $_sc_proto/$_sc_ports from $_sc_ns${_sc_src:+ ($_sc_src)} (${_sc_count:-?} ports${_sc_rate:+, at least $_sc_rate packets/s})"
 	log DEBUG "+ $_sc_cmd"
 	_sc_started=$(date +%s)
 	# shellcheck disable=SC2086 # NMAP may include options
@@ -1243,8 +1251,8 @@ run_scan() {
 	if [ -n "$_sc_count" ] && [ "$_sc_seen" != "$_sc_count" ]; then
 		log ERROR "Could not run $_sc_desc: nmap reported $_sc_seen of the $_sc_count scanned ports"
 		log ERROR "  command: $_sc_cmd"
-		if grep -q 'timed out' "$_sc_out" "$_sc_xml" 2>/dev/null; then
-			log ERROR "  (nmap gave up on $_sc_dst after its host timeout of $_sc_hto seconds: scan fewer ports)"
+		if grep -qE 'timedout="true"|due to host timeout' "$_sc_out" "$_sc_xml" 2>/dev/null; then
+			log ERROR "  (nmap gave up on $_sc_dst after its host timeout of $_sc_hto seconds: scan fewer ports, or set the scan's minRate)"
 		fi
 		PROBE_ERROR="scan $PROBE_NUM was incomplete"
 		return 2

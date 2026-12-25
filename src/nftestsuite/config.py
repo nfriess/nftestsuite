@@ -38,7 +38,7 @@ DEFAULT_TESTCASES_DIR = "testcases"  # relative to the directory of testsuite.ya
 DEFAULT_NMAP = "nmap"
 _LISTENER_KEYS = {"network", "host", "protocol", "port", "multicastGroup"}
 _PROBE_KEYS = {"network", "source", "destination", "protocol", "port", "expect", "expectSource", "type", "ttl"}
-_SCAN_KEYS = {"network", "source", "targets", "protocol", "ports", "expect"}
+_SCAN_KEYS = {"network", "source", "targets", "protocol", "ports", "expect", "minRate"}
 # Scans (nmap): each scanned port's outcome, in the probes' vocabulary
 # (accept = open, reject = closed or an ICMP error, timeout = no answer)
 SCAN_OUTCOMES = ("accept", "reject", "timeout")
@@ -126,6 +126,7 @@ class Scan:
     expect: dict[str, PortRanges]  # outcome -> ports with that outcome
     default: str  # the outcome of every other scanned port
     source: IPAddress | None = None
+    min_rate: int | None = None  # nmap --min-rate: packets per second to send at least
 
     @property
     def port_count(self) -> int:
@@ -638,6 +639,11 @@ def _parse_scan(raw: Any, networks: dict[str, Network], where: str) -> Scan:
     ports = _parse_port_list(raw.get("ports", DEFAULT_SCAN_PORTS), f"{where}.ports")
     # Every port named under expect is scanned, even if 'ports' leaves it out
     ports = _merge_ranges(list(ports) + [r for ranges in expect.values() for r in ranges])
+    # nmap --min-rate: unset leaves nmap's own (-T4) pacing
+    min_rate = raw.get("minRate")
+    if min_rate is not None and (isinstance(min_rate, bool) or not isinstance(min_rate, int) or min_rate < 1):
+        raise ConfigError(f"{where}.minRate: expected a whole number of packets per second, at least 1, "
+                          f"got {min_rate!r}")
     return Scan(
         network=MAIN_NETWORK if net is None else net.name,
         targets=tuple(targets),
@@ -646,6 +652,7 @@ def _parse_scan(raw: Any, networks: dict[str, Network], where: str) -> Scan:
         expect=expect,
         default=default,
         source=source,
+        min_rate=min_rate,
     )
 
 

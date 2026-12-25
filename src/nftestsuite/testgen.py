@@ -136,6 +136,8 @@ def _scan_lines(sc: Scan) -> list[str]:
             opts += f" --{outcome} {q(format_ports(sc.expect[outcome]))}"
     if sc.source is not None:
         opts += f" --source {q(str(sc.source))}"
+    if sc.min_rate is not None:
+        opts += f" --min-rate {sc.min_rate}"
     return [f"scan {q(sc.network)} {sc.protocol} {q(str(target))} {q(format_ports(sc.ports))}{opts}"
             for target in sc.targets]
 
