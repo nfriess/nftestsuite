@@ -1,7 +1,8 @@
 # nftestsuite
 
-A tool for testing Linux netfilter (firewall) scripts on an OpenWRT device
-(or another Linux host, see [Other Linux hosts](#other-linux-hosts)).
+A tool for testing Linux netfilter (firewall) scripts on Linux hosts,
+including Ubuntu and OpenWRT, but it should work on any Linux system
+that supports network namespaces.
 
 nftestsuite builds a small virtual test network on the device itself: each
 configured network (e.g. `lan`, `wan`) becomes a Linux network namespace
@@ -698,7 +699,7 @@ On your workstation:
 - [PyYAML](https://pypi.org/project/PyYAML/) and
   [paramiko](https://pypi.org/project/paramiko/)
 
-On the device (OpenWRT):
+On the device (Linux test system or OpenWRT):
 
 - SSH access as `root` (or as a user with passwordless sudo and `sudo: true`,
   see [Other Linux hosts](#other-linux-hosts)), either with an SSH key or a
@@ -765,9 +766,9 @@ password on, so the user needs `NOPASSWD` in sudoers.
 
 ### Other Linux hosts
 
-nftestsuite was written for OpenWRT, but runs on other Linux hosts too (e.g.
-Debian or Ubuntu), with their `/bin/sh` (e.g. dash). Things to change from
-the example configuration:
+nftestsuite was written for just about any Linux system, including
+Debian/Ubuntu, or OpenWRT.  The example configuration is for an OpenWRT
+system, so for Debian/Ubuntu as an example, you will want to change:
 
 - Unless you log in as `root`, set `sudo: true` (see above).
 - Install the tools with the distribution's package manager in a
